@@ -184,6 +184,9 @@ module DebugMcp
         # the request thread in normal context BEFORE start_processing fires,
         # so the event subscriber catches the request from its beginning.
         DAP_ESCAPE_METHOD = "ActionController::Metal#dispatch"
+        # How long to wait for the escape breakpoint to appear in the
+        # breakpoint listing (the `,break` passthrough output is async).
+        ESCAPE_ARM_TIMEOUT = 4
 
         # DAP path. Same shape as the console flow — CSRF handling, event
         # subscriber, log capture, concurrent HTTP + wait-for-stop — but the
@@ -196,6 +199,18 @@ module DebugMcp
           subscriber_ready = false
           escape_armed = false
           want_csrf = method != "GET"
+
+          # A running process can't be prepared (CSRF toggle, subscriber, log
+          # snapshot all need a paused debuggee) — pause it first, same as the
+          # console path's auto_repause!. Best-effort: proceed unpaused if the
+          # process can't be stopped.
+          unless session.paused
+            begin
+              session.auto_repause!
+            rescue DebugMcp::Error
+              nil
+            end
+          end
 
           if session.paused
             log_capture = start_log_capture(session) # file-based; trap-safe evals only
@@ -267,9 +282,26 @@ module DebugMcp
         # Register the temporary escape breakpoint through the `,break`
         # passthrough (breakpoint registration runs in the debug gem's
         # session thread — safe even in trap context). Returns true on success.
+        #
+        # The passthrough is asynchronous — the drained output of `break` can
+        # be empty even though the breakpoint was (or is about to be)
+        # registered (same race as ADR-0011). The breakpoint listing is the
+        # authority: poll it until the escape entry appears. Arming must be
+        # confirmed BEFORE the HTTP request fires, or the request can pass
+        # dispatch without stopping and the deferred CSRF/subscriber setup
+        # never runs.
         def dap_arm_escape_breakpoint(session)
           output = session.run_debug_command("break #{DAP_ESCAPE_METHOD}")
-          output.lines.first&.match?(/BP - Method/) || false
+          return true if output.lines.first&.match?(/BP - Method/)
+
+          deadline = Time.now + ESCAPE_ARM_TIMEOUT
+          loop do
+            listing = session.run_debug_command("info breakpoints")
+            return true if listing.each_line.any? { |l| l.include?("BP - Method") && l.include?(DAP_ESCAPE_METHOD) }
+            return false if Time.now >= deadline
+
+            sleep 0.2
+          end
         rescue DebugMcp::Error
           false
         end
