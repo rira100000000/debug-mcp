@@ -161,16 +161,22 @@ module DebugMcp
         )
         stdout_redirected = true
 
-        wrapped = "$__debug_mcp_err = nil; begin; #{SourceTagging.wrap(code)}; " \
-                  'rescue => __e; $__debug_mcp_err = "#{__e.class}: #{__e.message}"; nil; end'
-        value = @client.evaluate(wrapped, timeout: timeout)["result"]
+        # The evaluate response is only a truncated display preview, so the
+        # result value is staged in a global and its exact inspect / the
+        # captured stdout / the error are fetched via eval_string.
+        wrapped = "$__debug_mcp_err = nil; $__debug_mcp_val = begin; #{SourceTagging.wrap(code)}; " \
+                  'rescue => __e; $__debug_mcp_err = "#{__e.class}: #{__e.message}"; nil; end; nil'
+        @client.evaluate(wrapped, timeout: timeout)
 
-        captured = parse_inspected_string(
-          @client.evaluate('$stdout = STDOUT; $__debug_mcp_cap ? $__debug_mcp_cap.string : nil', timeout: 3)["result"],
+        value = eval_string("$__debug_mcp_val.inspect", max_bytes: EVAL_VALUE_MAX_BYTES) || "nil"
+
+        captured = eval_string(
+          "($stdout = STDOUT; $__debug_mcp_cap) ? $__debug_mcp_cap.string : nil",
+          max_bytes: EVAL_STDOUT_MAX_BYTES,
         )
         stdout_redirected = false
 
-        error = parse_inspected_string(@client.evaluate("$__debug_mcp_err", timeout: 3)["result"])
+        error = eval_string("$__debug_mcp_err.tap { $__debug_mcp_val = nil }")
 
         { value: value, stdout: captured, error: error }
       ensure
@@ -183,22 +189,83 @@ module DebugMcp
       end
     end
 
+    # Caps for eval_code fetches: keep even pathological values (huge AR
+    # relations, noisy stdout) bounded while staying far above typical use.
+    EVAL_VALUE_MAX_BYTES = 20_000
+    EVAL_STDOUT_MAX_BYTES = 20_000
+
     # Evaluate a raw expression and return its inspect representation.
-    # No stdout capture, no error wrapping — for internal plumbing queries.
+    # NOTE: DAP evaluate results are display previews — the debug gem
+    # truncates them via LimitedPP at ~180 chars and splits long strings
+    # into `"a" + "b"` chunks. Use eval_string when the exact value matters.
     def eval_expression(expression, timeout: EVAL_TIMEOUT)
       ensure_stopped!
       @client.evaluate(expression, timeout: timeout)["result"]
     end
 
+    # Byte size of one staged-string slice per fetch round-trip. Must stay
+    # (with quotes) under the debug gem's 180-char display cap.
+    STRING_FETCH_CHUNK = 120
+    # Default cap for eval_string fetches (decoded bytes) — a safety net
+    # against pathological values, generous enough for logs/JSON payloads.
+    STRING_FETCH_MAX_BYTES = 200_000
+
+    # Evaluate an expression and return its exact String value (#to_s), or
+    # nil when the expression yields nil / raises / produces an empty string.
+    #
+    # DAP evaluate responses are LimitedPP display previews (truncated at
+    # ~180 chars, pp-chunked), so the value is staged base64-encoded in a
+    # global on the debuggee and fetched in slices that fit under the cap.
+    def eval_string(expression, timeout: EVAL_TIMEOUT, max_bytes: STRING_FETCH_MAX_BYTES)
+      ensure_stopped!
+
+      size_result = @client.evaluate(
+        "$__debug_mcp_str = [(#{expression})].map { |__dm_v| " \
+        "__dm_v.nil? ? nil : [__dm_v.to_s].pack('m0') }.first; " \
+        "$__debug_mcp_str ? $__debug_mcp_str.bytesize : nil",
+        timeout: timeout,
+      )["result"]
+      return nil unless size_result&.match?(/\A\d+\z/)
+
+      total = size_result.to_i
+      return nil if total.zero?
+
+      # Base64 length for max_bytes of decoded payload, 4-byte aligned.
+      b64_limit = ((max_bytes + 2) / 3) * 4
+      fetch_total = [total, b64_limit].min
+
+      b64 = +""
+      pos = 0
+      while pos < fetch_total
+        chunk = @client.evaluate("$__debug_mcp_str[#{pos}, #{STRING_FETCH_CHUNK}]", timeout: timeout)["result"]
+        unless chunk&.start_with?('"')
+          raise SessionError, "Unexpected slice result while fetching a string value: #{chunk.inspect}"
+        end
+
+        b64 << chunk.delete('"')
+        pos += STRING_FETCH_CHUNK
+      end
+
+      begin
+        @client.evaluate("$__debug_mcp_str = nil", timeout: 3)
+      rescue DebugMcp::Error
+        # Best-effort cleanup of the staging global
+      end
+
+      value = b64.unpack1("m").force_encoding(Encoding::UTF_8)
+      value = value.scrub unless value.valid_encoding?
+      value << "\n... (truncated at #{max_bytes} bytes)" if total > fetch_total
+      value.empty? ? nil : value
+    end
+
     # Check breakpoint condition syntax in the target process.
     # Returns a warning string when the condition does not compile, nil otherwise.
     def validate_condition_syntax(condition)
-      result = eval_expression(
+      message = eval_string(
         "begin; RubyVM::InstructionSequence.compile(#{condition.inspect}); nil; " \
         "rescue SyntaxError => __e; __e.message; end",
         timeout: 5,
       )
-      message = parse_inspected_string(result)
       return nil unless message
 
       "WARNING: Condition may have a syntax error: #{message}\n" \
@@ -357,6 +424,33 @@ module DebugMcp
 
     def step_out(timeout: CONTINUE_TIMEOUT)
       run_and_wait(:step_out, timeout: timeout)
+    end
+
+    # Wait for the running debuggee to stop WITHOUT resuming it first (the
+    # DAP analog of DebugClient#wait_for_breakpoint). Used when something
+    # external (e.g. an HTTP request) is expected to trigger a breakpoint.
+    def wait_for_stop(timeout: CONTINUE_TIMEOUT, &interrupt_check)
+      @client.wait_for_stopped(timeout: timeout, &interrupt_check)
+    end
+
+    # DebugClient-compatible name, used by tools whose code paths serve
+    # both protocols (e.g. the rails_* tools).
+    def auto_repause!
+      ensure_stopped!
+    end
+
+    # True when the stopped thread is in signal trap context (the state a
+    # SIGURG attach-pause leaves a process in). Thread operations — Mutex
+    # locks, and notably Zeitwerk's const_added hook, i.e. DEFINING A NEW
+    # TOP-LEVEL CONSTANT in a Rails app — raise ThreadError there.
+    # DebugClient-compatible name (RailsHelper.trap_context? probes for it).
+    def in_trap_context?
+      eval_expression(
+        "begin; Mutex.new.lock.unlock; false; rescue ThreadError; true; end",
+        timeout: 5,
+      ) == "true"
+    rescue DebugMcp::Error
+      false
     end
 
     # Bring the session to a stopped state. Waits briefly for an in-flight
@@ -648,33 +742,6 @@ module DebugMcp
     def final_program_output
       out = @client.take_output
       out.empty? ? nil : out
-    end
-
-    # Parse the inspect representation of a String (or nil) returned by a
-    # DAP evaluate — the value is our own controlled query result, not
-    # arbitrary debugger UI text.
-    def parse_inspected_string(result)
-      return nil if result.nil?
-
-      cleaned = result.strip
-      return nil if cleaned == "nil" || cleaned.empty? || cleaned == '""'
-
-      if cleaned.start_with?('"') && cleaned.end_with?('"')
-        cleaned = unescape_ruby_string(cleaned[1..-2])
-      end
-      cleaned.empty? ? nil : cleaned
-    end
-
-    def unescape_ruby_string(str)
-      str.gsub(/\\([nrte\\"'#])/) do
-        case ::Regexp.last_match(1)
-        when "n" then "\n"
-        when "r" then "\r"
-        when "t" then "\t"
-        when "e" then "\e"
-        else ::Regexp.last_match(1)
-        end
-      end
     end
 
     def read_captured_file(path)

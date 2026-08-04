@@ -10,10 +10,16 @@ RSpec.describe DebugMcp::DapSession do
 
   DEFAULT_FRAME = { id: 11, name: "<main>", line: 3, source: { path: "/tmp/dap-session-spec.rb" } }.freeze
 
-  # Scripted server covering the requests DapSession issues. evaluate_map
-  # maps expression patterns to result strings (or procs); on_request runs
-  # first and wins by returning true.
+  # Scripted server covering the requests DapSession issues.
+  #
+  # evaluate_map maps expression patterns to results (or procs). Top-level
+  # evaluates return the mapped value as the display result; eval_string
+  # staging requests (`$__debug_mcp_str = [(inner)]...`) match the map
+  # against the INNER expression and serve the mapped value as the exact
+  # string through the base64 slice protocol. on_request runs first and
+  # wins by returning true.
   def start_session(evaluate_map: {}, frame: DEFAULT_FRAME, on_request: nil, pause: true)
+    staged = { b64: nil }
     @server = FakeDapServer.new do |srv, req|
       handled = on_request&.call(srv, req)
       next true if handled
@@ -52,10 +58,32 @@ RSpec.describe DebugMcp::DapSession do
         true
       when "evaluate"
         expr = req.dig("arguments", "expression")
-        entry = evaluate_map.find { |pattern, _| pattern === expr }
-        result = entry ? entry[1] : "nil"
-        result = result.call(expr) if result.respond_to?(:call)
-        srv.send_response(req, body: { result: result, variablesReference: 0 })
+        case expr
+        when /\A\$__debug_mcp_str = \[\((.*)\)\]\.map/m
+          # eval_string staging: resolve the inner expression via the map
+          # and stage its base64 form, answering with the byte size.
+          inner = ::Regexp.last_match(1)
+          entry = evaluate_map.find { |pattern, _| pattern === inner }
+          raw = entry && entry[1]
+          raw = raw.call(inner) if raw.respond_to?(:call)
+          if raw.nil?
+            staged[:b64] = nil
+            srv.send_response(req, body: { result: "nil", variablesReference: 0 })
+          else
+            staged[:b64] = [raw.to_s].pack("m0")
+            srv.send_response(req, body: { result: staged[:b64].bytesize.to_s, variablesReference: 0 })
+          end
+        when /\A\$__debug_mcp_str\[(\d+), (\d+)\]\z/
+          slice = staged[:b64].to_s[::Regexp.last_match(1).to_i, ::Regexp.last_match(2).to_i]
+          srv.send_response(req, body: { result: "\"#{slice}\"", variablesReference: 0 })
+        when "$__debug_mcp_str = nil"
+          srv.send_response(req, body: { result: "nil", variablesReference: 0 })
+        else
+          entry = evaluate_map.find { |pattern, _| pattern === expr }
+          result = entry ? entry[1] : "nil"
+          result = result.call(expr) if result.respond_to?(:call)
+          srv.send_response(req, body: { result: result, variablesReference: 0 })
+        end
         true
       else
         false
@@ -91,8 +119,8 @@ RSpec.describe DebugMcp::DapSession do
   describe "#eval_code" do
     it "returns the value and captured stdout" do
       session = start_session(evaluate_map: {
-        /\A\$__debug_mcp_err = nil; begin;/ => "6",
-        /\$__debug_mcp_cap \? \$__debug_mcp_cap\.string : nil/ => '"out!\n"',
+        /\A\$__debug_mcp_val\.inspect\z/ => "6",
+        /\$__debug_mcp_cap\.string/ => "out!\n",
       })
 
       result = session.eval_code("puts 'out!'; 2 * 3")
@@ -102,9 +130,20 @@ RSpec.describe DebugMcp::DapSession do
       expect(result[:error]).to be_nil
     end
 
+    it "fetches long multi-line values exactly (past the 180-char DAP preview cap)" do
+      long_value = Array.new(30) { |i| "line #{i} of a value well past the preview cap" }.join("\n")
+      session = start_session(evaluate_map: {
+        /\A\$__debug_mcp_val\.inspect\z/ => long_value,
+      })
+
+      result = session.eval_code("something_long")
+
+      expect(result[:value]).to eq(long_value)
+    end
+
     it "reports errors raised by the code" do
       session = start_session(evaluate_map: {
-        /\A\$__debug_mcp_err\z/ => '"RuntimeError: kaboom"',
+        /\A\$__debug_mcp_err\.tap/ => "RuntimeError: kaboom",
       })
 
       result = session.eval_code("raise 'kaboom'")
@@ -128,9 +167,9 @@ RSpec.describe DebugMcp::DapSession do
     it "wraps events with SourceTagging so debug evals are distinguishable" do
       seen = nil
       session = start_session(evaluate_map: {
-        /\A\$__debug_mcp_err = nil; begin;/ => ->(expr) {
+        /\A\$__debug_mcp_err = nil; \$__debug_mcp_val = begin;/ => ->(expr) {
           seen = expr
-          "1"
+          "nil"
         },
       })
 
@@ -303,7 +342,7 @@ RSpec.describe DebugMcp::DapSession do
 
     it "returns a warning for syntax errors" do
       session = start_session(evaluate_map: {
-        /InstructionSequence\.compile/ => '"syntax error, unexpected end-of-input"',
+        /InstructionSequence\.compile/ => "syntax error, unexpected end-of-input",
       })
 
       warning = session.validate_condition_syntax("x >")

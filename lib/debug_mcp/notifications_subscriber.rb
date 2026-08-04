@@ -24,7 +24,8 @@ module DebugMcp
     ].freeze
 
     INJECTION_CODE = <<~RUBY
-      unless defined?(::DebugMcpNotificationsBuffer)
+      unless defined?(::DebugMcpNotificationsBuffer) &&
+             ::DebugMcpNotificationsBuffer.respond_to?(:fetch_since)
         module ::DebugMcpNotificationsBuffer
           BUFFER_MAX = #{BUFFER_MAX}
           SUBSCRIBED_EVENTS = #{SUBSCRIBED_EVENTS.inspect}.freeze
@@ -175,10 +176,24 @@ module DebugMcp
       def install(client)
         return false unless RailsHelper.rails?(client)
 
-        encoded = Base64.strict_encode64(INJECTION_CODE)
-        cmd = "p begin; require 'base64'; eval(::Base64.decode64('#{encoded}').force_encoding('UTF-8')); " \
-              ":debug_mcp_subscriber_ok; rescue => __e; \"\#{__e.class}: \#{__e.message}\"; end"
-        result = client.send_command(cmd)
+        # In signal trap context, defining the buffer module trips Zeitwerk's
+        # const_added mutex (ThreadError) and leaves an empty module behind.
+        # Skip and let the caller retry from a normal-context stop.
+        return false if RailsHelper.trap_context?(client)
+
+        result = if RailsHelper.dap_session?(client)
+          # DAP requests are JSON — the injection code passes through as-is.
+          client.eval_expression(
+            "begin; #{INJECTION_CODE}\n:debug_mcp_subscriber_ok; " \
+            'rescue => __e; "#{__e.class}: #{__e.message}"; end',
+            timeout: 15,
+          )
+        else
+          encoded = Base64.strict_encode64(INJECTION_CODE)
+          cmd = "p begin; require 'base64'; eval(::Base64.decode64('#{encoded}').force_encoding('UTF-8')); " \
+                ":debug_mcp_subscriber_ok; rescue => __e; \"\#{__e.class}: \#{__e.message}\"; end"
+          client.send_command(cmd)
+        end
         result.include?("debug_mcp_subscriber_ok")
       rescue DebugMcp::Error
         false
@@ -186,9 +201,12 @@ module DebugMcp
 
       # Remove the subscriber. Best-effort; returns nil on error.
       def uninstall(client)
-        client.send_command(
-          "::DebugMcpNotificationsBuffer.uninstall if defined?(::DebugMcpNotificationsBuffer)",
-        )
+        code = "::DebugMcpNotificationsBuffer.uninstall if defined?(::DebugMcpNotificationsBuffer)"
+        if RailsHelper.dap_session?(client)
+          client.eval_expression(code)
+        else
+          client.send_command(code)
+        end
       rescue DebugMcp::Error
         nil
       end
@@ -197,25 +215,34 @@ module DebugMcp
       def fetch_by_request_id(client, request_id)
         return [] unless request_id
 
-        code = "puts(defined?(::DebugMcpNotificationsBuffer) ? " \
-               "::DebugMcpNotificationsBuffer.fetch_by_request_id(#{request_id.inspect}).to_json : '[]')"
-        result = client.send_command(code)
-        parse_json_array(result)
-      rescue DebugMcp::Error
-        []
+        fetch_events(client,
+          "defined?(::DebugMcpNotificationsBuffer) ? " \
+          "::DebugMcpNotificationsBuffer.fetch_by_request_id(#{request_id.inspect}).to_json : '[]'")
       end
 
       # Fetch events fired at-or-after the given timestamp.
       def fetch_since(client, timestamp)
-        code = "puts(defined?(::DebugMcpNotificationsBuffer) ? " \
-               "::DebugMcpNotificationsBuffer.fetch_since(#{timestamp.to_f}).to_json : '[]')"
-        result = client.send_command(code)
-        parse_json_array(result)
-      rescue DebugMcp::Error
-        []
+        fetch_events(client,
+          "defined?(::DebugMcpNotificationsBuffer) ? " \
+          "::DebugMcpNotificationsBuffer.fetch_since(#{timestamp.to_f}).to_json : '[]'")
       end
 
       private
+
+      # Run a JSON-string-returning expression and parse the array.
+      # Console: `puts` output is captured as the command result. DAP: puts
+      # goes to the debuggee's stdout, and evaluate results are truncated
+      # display previews, so the exact JSON is fetched via eval_string.
+      def fetch_events(client, expr)
+        if RailsHelper.dap_session?(client)
+          json = client.eval_string(expr)
+          json ? parse_json_array(json) : []
+        else
+          parse_json_array(client.send_command("puts(#{expr})"))
+        end
+      rescue DebugMcp::Error
+        []
+      end
 
       def parse_json_array(text)
         return [] unless text

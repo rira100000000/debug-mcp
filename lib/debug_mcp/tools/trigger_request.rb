@@ -128,9 +128,9 @@ module DebugMcp
           begin
             client = manager.client(session_id)
             if DapToolSupport.dap_session?(client)
-              return DapToolSupport.unsupported("trigger_request",
-                alternative: "Send the HTTP request with your own tools (e.g., curl) after " \
-                             "setting breakpoints, then use continue_execution to wait for the stop.")
+              return call_dap(client, method: method, url: url, headers: headers, body: body,
+                              timeout_sec: timeout_sec, request_id: request_id, skip_csrf: skip_csrf,
+                              formatter_limits: formatter_limits, include_debug_eval: include_debug_eval)
             end
             # Recover paused state if a previous timeout left @paused=false
             # while the process is actually still paused in the debugger.
@@ -179,6 +179,147 @@ module DebugMcp
         end
 
         private
+
+        # DAP path. Same shape as the console flow — CSRF handling, event
+        # subscriber, log capture, concurrent HTTP + wait-for-stop — but the
+        # eval-based pieces go through DapSession/protocol-aware helpers and
+        # the stop is observed as a DAP stopped event instead of parsed text.
+        def call_dap(session, method:, url:, headers:, body:, timeout_sec:, request_id:,
+                     skip_csrf:, formatter_limits:, include_debug_eval:)
+          csrf_disabled = false
+          log_capture = nil
+          subscriber_ready = false
+
+          if session.paused
+            if method != "GET" && should_disable_csrf?(skip_csrf, session)
+              csrf_disabled = dap_disable_csrf(session)
+            end
+            subscriber_ready = NotificationsSubscriber.install(session)
+            log_capture = start_log_capture(session)
+          end
+
+          http_holder = { response: nil, error: nil, done: false }
+          http_thread = start_http_thread(method, url, headers, body, HTTP_BREAKPOINT_TIMEOUT, http_holder)
+
+          result = if session.paused
+            session.continue_execution(timeout: timeout_sec) { http_holder[:done] }
+          else
+            session.wait_for_stop(timeout: timeout_sec) { http_holder[:done] }
+          end
+
+          # The pre-resume install can fail when the attach-pause left the
+          # process in signal trap context. A breakpoint stop runs in normal
+          # context, so retry once — events for this request are partial,
+          # subsequent trigger_requests get the full set.
+          if !subscriber_ready && result[:type] == :stopped && session.paused
+            subscriber_ready = NotificationsSubscriber.install(session)
+          end
+
+          response = build_dap_result_response(session, result, method, url,
+                                               http_thread, http_holder, timeout_sec)
+          response = append_captured_logs(response, log_capture)
+          append_notifications_events(response, session, request_id, subscriber_ready,
+                                      limits: formatter_limits,
+                                      include_debug_eval: include_debug_eval)
+        rescue DebugMcp::Error => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+        ensure
+          if csrf_disabled && session.connected? && session.paused
+            dap_restore_csrf(session)
+          end
+        end
+
+        def build_dap_result_response(session, result, method, url, http_thread, http_holder, timeout)
+          case result[:type]
+          when :stopped
+            handled = session.handle_stop_outcome(result)
+            # Save pending HTTP info so continue_execution can retrieve the response
+            session.pending_http = { thread: http_thread, holder: http_holder,
+                                     method: method, url: url, started_at: Time.now }
+            text = "HTTP #{method} #{url} — request sent.\n\n" \
+                   "Breakpoint hit:\n#{handled[:text]}\n\n" \
+                   "The request is paused at the breakpoint. " \
+                   "Use 'get_context' to inspect variables, " \
+                   "then 'continue_execution' to let the request complete and see the HTTP response."
+            MCP::Tool::Response.new([{ type: "text", text: text }])
+
+          when :terminated
+            http_thread.join(HTTP_JOIN_TIMEOUT)
+            text = session.build_exit_text("The server process exited during the request.")
+            if http_holder[:response]
+              text += "\n\n#{format_response(http_holder[:response])}"
+            elsif http_holder[:error]
+              text += "\n\nHTTP error: #{http_holder[:error].message}"
+            end
+            MCP::Tool::Response.new([{ type: "text", text: text }])
+
+          when :interrupted
+            # HTTP completed without hitting a breakpoint
+            http_thread.join(HTTP_JOIN_TIMEOUT)
+            build_http_done_response(method, url, http_holder, repaused: dap_repause(session))
+
+          else # :timeout
+            http_thread.join(HTTP_JOIN_TIMEOUT)
+            if http_holder[:done]
+              build_http_done_response(method, url, http_holder, repaused: dap_repause(session))
+            else
+              recovery_note = dap_repause(session) ? "Recovery: Successfully re-paused the process. " \
+                "You can set breakpoints and retry, or use 'disconnect' to detach.\n\n" : ""
+              text = "HTTP #{method} #{url}\n\n" \
+                     "No breakpoint was hit and the request has not completed after #{timeout}s.\n" \
+                     "Possible causes:\n" \
+                     "  - No breakpoints are set on the code path for this request\n" \
+                     "  - The URL may be incorrect (check the path and port)\n" \
+                     "  - The server may be processing a long-running operation\n\n"
+              text += recovery_note
+              text += dap_breakpoint_diagnostics(session)
+              MCP::Tool::Response.new([{ type: "text", text: text }])
+            end
+          end
+        end
+
+        def dap_disable_csrf(session)
+          result = session.eval_expression(
+            "defined?(ActionController::Base) && ActionController::Base.allow_forgery_protection",
+          )
+          return false unless result == "true"
+
+          session.eval_expression("ActionController::Base.allow_forgery_protection = false; nil")
+          true
+        rescue DebugMcp::Error
+          false
+        end
+
+        def dap_restore_csrf(session)
+          session.eval_expression("ActionController::Base.allow_forgery_protection = true; nil")
+        rescue DebugMcp::Error
+          # Best-effort: session may have ended
+        end
+
+        # Bring the session back to a stopped state after the HTTP request
+        # completed with no breakpoint hit. Returns true when paused.
+        def dap_repause(session)
+          return true if session.paused
+
+          session.ensure_stopped!
+          session.paused
+        rescue DebugMcp::Error
+          false
+        end
+
+        def dap_breakpoint_diagnostics(session)
+          return RUNNING_DIAGNOSTICS_HINT unless session.connected? && session.paused
+
+          if session.breakpoint_count.zero?
+            "Current breakpoints: (none set)\n" \
+            "Hint: Use 'set_breakpoint' to add a breakpoint before calling trigger_request.\n"
+          else
+            "Current breakpoints:\n#{session.breakpoints_text}\n\n" \
+            "Verify that the breakpoint file paths match your request's code path.\n"
+          end
+        rescue DebugMcp::Error
+          RUNNING_DIAGNOSTICS_HINT
+        end
 
         def handle_with_debug_session(client, method, url, headers, body, timeout)
           http_holder = { response: nil, error: nil, done: false }

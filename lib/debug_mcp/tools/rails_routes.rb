@@ -39,10 +39,6 @@ module DebugMcp
       class << self
         def call(controller: nil, path: nil, session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
-          if DapToolSupport.dap_session?(client)
-            return DapToolSupport.unsupported("rails_routes")
-          end
-
           client.auto_repause!
           RailsHelper.require_rails!(client)
 

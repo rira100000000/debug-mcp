@@ -37,9 +37,6 @@ module DebugMcp
       class << self
         def call(target:, session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
-          if DapToolSupport.dap_session?(client)
-            return DapToolSupport.unsupported("get_source", alternative: "Use evaluate_code with Method#source_location, or read the file directly.")
-          end
 
           client.auto_repause!
 
@@ -54,6 +51,19 @@ module DebugMcp
 
         private
 
+        # Evaluate a probe expression and return the cleaned inspect string.
+        # Console: `p` command with the "=> " prefix stripped. DAP: evaluate
+        # result as-is. When the target doesn't exist, the console output
+        # contains "eval error:" while DAP returns the exception's inspect
+        # ("#<NameError: ...>") — both are surfaced to the caller unchanged.
+        def probe(client, expr)
+          if DapToolSupport.dap_session?(client)
+            client.eval_expression(expr).to_s.strip
+          else
+            client.send_command("p #{expr}").strip.sub(/\A=>\s*/, "")
+          end
+        end
+
         def get_method_source(client, target)
           if target.include?("#")
             class_name, method_name = target.split("#", 2)
@@ -65,7 +75,12 @@ module DebugMcp
 
           # Get source_location and parameters in one eval
           info_code = "[#{method_ref}.source_location, #{method_ref}.parameters]"
-          raw = client.send_command("p #{info_code}").strip.sub(/\A=>\s*/, "")
+          raw = probe(client, info_code)
+
+          if raw.start_with?("#<")
+            # DAP evaluate returns exceptions as their inspect (e.g. missing class/method)
+            return MCP::Tool::Response.new([{ type: "text", text: "Error: #{target}: #{raw}" }])
+          end
 
           if raw == "nil" || raw.start_with?("[nil")
             return MCP::Tool::Response.new([{
@@ -75,12 +90,17 @@ module DebugMcp
           end
 
           # Parse source_location from output: [["file.rb", 26], [[:req, :name], ...]]
-          # Use a second eval to get clean values
-          file_output = client.send_command("p #{method_ref}.source_location[0]").strip.sub(/\A=>\s*/, "")
-          line_output = client.send_command("p #{method_ref}.source_location[1]").strip.sub(/\A=>\s*/, "")
-          params_output = client.send_command("p #{method_ref}.parameters").strip.sub(/\A=>\s*/, "")
+          # Use a second eval to get clean values. The file path must be
+          # exact (it is opened below); DAP previews truncate long values,
+          # so it goes through eval_string there.
+          file = if DapToolSupport.dap_session?(client)
+            client.eval_string("#{method_ref}.source_location[0]").to_s
+          else
+            probe(client, "#{method_ref}.source_location[0]").delete('"')
+          end
+          line_output = probe(client, "#{method_ref}.source_location[1]")
+          params_output = probe(client, "#{method_ref}.parameters")
 
-          file = file_output.delete('"')
           line = line_output.to_i
 
           # Read source directly from filesystem, or via remote if Docker/remote connection
@@ -100,16 +120,20 @@ module DebugMcp
         def get_class_info(client, target)
           parts = []
 
-          name = client.send_command("p #{target}.name").strip.sub(/\A=>\s*/, "")
+          name = probe(client, "#{target}.name")
+          if name.start_with?("#<")
+            return MCP::Tool::Response.new([{ type: "text", text: "Error: #{target}: #{name}" }])
+          end
+
           parts << "Class: #{name}"
 
-          ancestors = client.send_command("p #{target}.ancestors.first(10).map(&:to_s)").strip.sub(/\A=>\s*/, "")
+          ancestors = probe(client, "#{target}.ancestors.first(10).map(&:to_s)")
           parts << "Ancestors: #{ancestors}"
 
-          imethods = client.send_command("p #{target}.instance_methods(false).sort.first(30)").strip.sub(/\A=>\s*/, "")
+          imethods = probe(client, "#{target}.instance_methods(false).sort.first(30)")
           parts << "Instance methods: #{imethods}"
 
-          cmethods = client.send_command("p (#{target}.methods - Class.methods).sort.first(30)").strip.sub(/\A=>\s*/, "")
+          cmethods = probe(client, "(#{target}.methods - Class.methods).sort.first(30)")
           parts << "Class methods: #{cmethods}"
 
           MCP::Tool::Response.new([{ type: "text", text: parts.join("\n") }])

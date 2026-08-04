@@ -109,6 +109,9 @@ def build_mock_dap_session(connected: true, pid: 12_345, paused: true)
   allow(session).to receive(:disconnect)
   allow(session).to receive(:close_socket)
   allow(session).to receive(:validate_condition_syntax).and_return(nil)
+  allow(session).to receive(:pending_http=)
+  allow(session).to receive(:auto_repause!).and_return(false)
+  allow(session).to receive(:ensure_stopped!).and_return(false)
   session
 end
 

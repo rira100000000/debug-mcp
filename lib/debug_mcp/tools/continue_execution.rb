@@ -119,7 +119,16 @@ module DebugMcp
         def call_dap(client, server_context)
           has_breakpoints = client.breakpoint_count > 0
 
-          result = client.continue_execution
+          # HTTP request left in flight by trigger_request: interrupt the
+          # wait as soon as it completes, and append its response below.
+          pending = client.pending_http
+          client.pending_http = nil if pending
+
+          result = if pending
+            client.continue_execution { pending[:holder][:done] }
+          else
+            client.continue_execution
+          end
           handled = client.handle_stop_outcome(result, exit_header: "Program finished execution.")
 
           text = case handled[:type]
@@ -127,6 +136,10 @@ module DebugMcp
             "Execution resumed.\n\n#{handled[:text]}"
           when :terminated
             handled[:text]
+          when :interrupted
+            ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
+            "The pending HTTP request completed before any breakpoint was hit.\n" \
+            "Any investigation tool will pause the process again."
           else # :timeout
             base = if has_breakpoints
               ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
@@ -149,6 +162,7 @@ module DebugMcp
             base
           end
 
+          text = append_http_response(text, pending)
           MCP::Tool::Response.new([{ type: "text", text: text }])
         end
 

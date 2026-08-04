@@ -74,8 +74,8 @@ module DebugMcp
             description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
                          "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
                          "Protocol: structured data, exception breakpoints for arbitrary classes, " \
-                         "and uniform pause for local/remote targets. Some tools are not yet " \
-                         "available on DAP sessions (trigger_request, inspect_object, rails_*).",
+                         "and uniform pause for local/remote targets. Not yet on DAP: trap-context " \
+                         "auto-escape, Docker/remote file access, breakpoint restore across sessions.",
           },
         },
       )
@@ -303,10 +303,10 @@ module DebugMcp
           text += " — PID: #{result[:pid]}" if result[:pid]
           text += "\nSession ID: #{result[:session_id]}"
           text += "\n\n#{result[:output]}" if result[:output]
-          text += "\n\nNote (experimental DAP session): trigger_request, inspect_object, " \
-                  "get_source, and the rails_* tools are not yet available. " \
-                  "Exception breakpoints support arbitrary classes " \
-                  "(set_breakpoint(exception_class: 'YourError'))."
+          text += "\n\nNote (experimental DAP session): exception breakpoints support arbitrary " \
+                  "classes (set_breakpoint(exception_class: 'YourError')). " \
+                  "Signal-trap-context auto-escape, Docker/remote file access, and breakpoint " \
+                  "restoration across sessions are not yet available on DAP."
 
           MCP::Tool::Response.new([{ type: "text", text: text }])
         rescue DebugMcp::Error => e

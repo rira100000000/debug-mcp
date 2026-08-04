@@ -153,4 +153,98 @@ RSpec.describe "MCP tools over DAP (integration)" do
     expect(text).to include("Disconnected from session.")
     expect(manager.active_sessions).to be_empty
   end
+
+  describe "trigger_request against a webrick server" do
+    def webrick_source(port)
+      <<~RUBY
+        require "webrick"
+
+        class Greeter
+          def greeting(name)
+            msg = "hello \#{name}"
+            msg.upcase
+          end
+        end
+
+        server = WEBrick::HTTPServer.new(
+          Port: #{port}, BindAddress: "127.0.0.1",
+          Logger: WEBrick::Log.new(File::NULL), AccessLog: [],
+        )
+        server.mount_proc("/greet") do |req, res|
+          res.body = Greeter.new.greeting(req.query["name"] || "world")
+        end
+        server.start
+      RUBY
+    end
+
+    GREETING_UPCASE_LINE = 6 # msg.upcase
+
+    def find_free_port
+      server = TCPServer.new("127.0.0.1", 0)
+      port = server.addr[1]
+      server.close
+      port
+    end
+
+    def wait_for_listen(port, timeout: 10)
+      deadline = Time.now + timeout
+      loop do
+        TCPSocket.new("127.0.0.1", port).close
+        return true
+      rescue Errno::ECONNREFUSED, Errno::ETIMEDOUT
+        raise "server did not listen on #{port}" if Time.now > deadline
+
+        sleep 0.1
+      end
+    end
+
+    it "hits a breakpoint mid-request and returns the HTTP response on continue" do
+      http_port = find_free_port
+      File.write(script, webrick_source(http_port))
+
+      # The server blocks in webrick's accept loop, so run_script reports it
+      # as running after the no-breakpoint grace wait.
+      text = response_text(run_script)
+      expect(text).to include("The script is running")
+
+      wait_for_listen(http_port)
+
+      bp = response_text(DebugMcp::Tools::SetBreakpoint.call(
+        file: script, line: GREETING_UPCASE_LINE, server_context: server_context,
+      ))
+      expect(bp).to include("BP - Line")
+
+      stop = response_text(DebugMcp::Tools::TriggerRequest.call(
+        method: "GET", url: "http://127.0.0.1:#{http_port}/greet?name=dap",
+        server_context: server_context,
+      ))
+      expect(stop).to include("request sent")
+      expect(stop).to include("Breakpoint hit:")
+      expect(stop).to include("target.rb:#{GREETING_UPCASE_LINE}")
+
+      value = response_text(DebugMcp::Tools::EvaluateCode.call(
+        code: "msg", server_context: server_context,
+      ))
+      expect(value).to eq('"hello dap"')
+
+      done = response_text(DebugMcp::Tools::ContinueExecution.call(server_context: server_context))
+      expect(done).to include("--- HTTP Response ---")
+      expect(done).to include("HELLO DAP")
+    end
+
+    it "returns the HTTP response directly when no breakpoint is hit" do
+      http_port = find_free_port
+      File.write(script, webrick_source(http_port))
+      run_script
+      wait_for_listen(http_port)
+
+      text = response_text(DebugMcp::Tools::TriggerRequest.call(
+        method: "GET", url: "http://127.0.0.1:#{http_port}/greet",
+        server_context: server_context,
+      ))
+
+      expect(text).to include("No breakpoint hit")
+      expect(text).to include("HELLO WORLD")
+    end
+  end
 end

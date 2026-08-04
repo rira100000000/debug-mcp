@@ -207,27 +207,138 @@ RSpec.describe "DAP tool branches" do
     end
   end
 
-  describe "tools without a DAP implementation yet" do
-    {
-      DebugMcp::Tools::InspectObject => { expression: "user" },
-      DebugMcp::Tools::GetSource => { target: "User#save" },
-      DebugMcp::Tools::RailsInfo => {},
-      DebugMcp::Tools::RailsRoutes => {},
-      DebugMcp::Tools::RailsModel => {},
-    }.each do |tool, params|
-      it "#{tool.name_value} explains the limitation" do
-        response = tool.call(**params, server_context: server_context)
+  describe DebugMcp::Tools::InspectObject do
+    it "inspects via eval_code and structured meta queries" do
+      allow(session).to receive(:eval_code).with("user")
+        .and_return({ value: '#<User id: 1>', stdout: nil, error: nil })
+      allow(session).to receive(:eval_string)
+        .and_return('["User", [:@id, :@name], nil]')
 
-        expect(response_text(response)).to include("not yet supported on DAP")
-      end
+      response = described_class.call(expression: "user", server_context: server_context)
+
+      expect(response_text(response)).to include("Value:\n#<User id: 1>")
+      expect(response_text(response)).to include("Class: User")
+      expect(response_text(response)).to include("Instance variables: [:@id, :@name]")
     end
 
-    it "trigger_request explains the limitation" do
-      response = DebugMcp::Tools::TriggerRequest.call(
-        method: "GET", url: "http://localhost:3000/", server_context: server_context,
-      )
+    it "reports evaluation errors" do
+      allow(session).to receive(:eval_code)
+        .and_return({ value: "nil", stdout: nil, error: "NameError: undefined local variable" })
 
-      expect(response_text(response)).to include("not yet supported on DAP")
+      response = described_class.call(expression: "nope", server_context: server_context)
+
+      expect(response_text(response)).to include("Error: NameError")
+    end
+  end
+
+  describe DebugMcp::Tools::GetSource do
+    it "resolves method sources via eval_expression probes" do
+      dir = Dir.mktmpdir("dap-branch")
+      file = File.join(dir, "user.rb")
+      File.write(file, "class User\n  def save\n    true\n  end\nend\n")
+
+      allow(session).to receive(:eval_string).with(/source_location\[0\]/).and_return(file)
+      allow(session).to receive(:eval_expression) do |expr|
+        case expr
+        when /source_location\[1\]/ then "2"
+        when /\.parameters\z/ then "[]"
+        else "[[\"#{file}\", 2], []]"
+        end
+      end
+
+      response = described_class.call(target: "User#save", server_context: server_context)
+
+      expect(response_text(response)).to include("File: #{file}:2")
+      expect(response_text(response)).to include("def save")
+    ensure
+      FileUtils.remove_entry(dir) if dir
+    end
+
+    it "surfaces missing targets as errors" do
+      allow(session).to receive(:eval_expression)
+        .and_return("#<NameError: uninitialized constant Nope>")
+
+      response = described_class.call(target: "Nope#x", server_context: server_context)
+
+      expect(response_text(response)).to include("Error: Nope#x: #<NameError")
+    end
+  end
+
+  describe DebugMcp::Tools::TriggerRequest do
+    it "reports a breakpoint hit and stores the pending HTTP request" do
+      allow(session).to receive(:eval_expression).and_return("nil") # rails? probe → not Rails
+      allow(session).to receive(:continue_execution)
+        .and_return({ type: :stopped, body: { "reason" => "breakpoint" } })
+      allow(session).to receive(:handle_stop_outcome)
+        .and_return({ type: :stopped, text: "Stop by: breakpoint\n=> index at /app.rb:5" })
+
+      response = described_class.call(method: "GET", url: "http://127.0.0.1:1/unreachable",
+                                      timeout: 1, server_context: server_context)
+
+      expect(session).to have_received(:pending_http=).with(hash_including(:thread, :holder, method: "GET"))
+      expect(response_text(response)).to include("request sent")
+      expect(response_text(response)).to include("Stop by: breakpoint")
+    end
+
+    it "returns the HTTP outcome when no breakpoint is hit" do
+      allow(session).to receive(:eval_expression).and_return("nil")
+      allow(session).to receive(:continue_execution).and_return({ type: :interrupted })
+
+      response = described_class.call(method: "GET", url: "http://127.0.0.1:1/unreachable",
+                                      timeout: 1, server_context: server_context)
+
+      # Connection refused → request error path, no breakpoint
+      expect(response_text(response)).to include("Request error")
+    end
+  end
+
+  describe DebugMcp::NotificationsSubscriber do
+    it "defers installation in signal trap context (Zeitwerk const_added would raise)" do
+      allow(session).to receive(:eval_expression).with("defined?(Rails)").and_return('"constant"')
+      allow(session).to receive(:in_trap_context?).and_return(true)
+
+      expect(described_class.install(session)).to be false
+    end
+
+    it "installs via a plain evaluate in normal context" do
+      allow(session).to receive(:eval_expression).with("defined?(Rails)").and_return('"constant"')
+      allow(session).to receive(:in_trap_context?).and_return(false)
+      allow(session).to receive(:eval_expression).with(/debug_mcp_subscriber_ok/, timeout: 15)
+        .and_return(":debug_mcp_subscriber_ok")
+
+      expect(described_class.install(session)).to be true
+    end
+
+    it "fetches events as exact JSON through eval_string" do
+      allow(session).to receive(:eval_string)
+        .with(/fetch_by_request_id\("req-1"\)/)
+        .and_return('[{"name":"sql.active_record","request_id":"req-1"}]')
+
+      events = described_class.fetch_by_request_id(session, "req-1")
+
+      expect(events).to eq([{ name: "sql.active_record", request_id: "req-1" }])
+    end
+  end
+
+  describe "rails tools on DAP sessions" do
+    it "rails_info runs through the protocol-aware RailsHelper" do
+      allow(session).to receive(:eval_expression).with("defined?(Rails)").and_return('"constant"')
+      allow(session).to receive(:eval_string) do |expr, *|
+        expr.include?("Rails.version") ? "7.1.0" : nil
+      end
+
+      response = DebugMcp::Tools::RailsInfo.call(server_context: server_context)
+
+      expect(response_text(response)).not_to include("not yet supported")
+      expect(response_text(response)).not_to include("Not a Rails application")
+    end
+
+    it "rails_info reports non-Rails processes" do
+      allow(session).to receive(:eval_expression).and_return("nil")
+
+      response = DebugMcp::Tools::RailsInfo.call(server_context: server_context)
+
+      expect(response_text(response)).to include("Not a Rails application")
     end
   end
 end

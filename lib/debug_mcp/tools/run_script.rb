@@ -55,7 +55,8 @@ module DebugMcp
             description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
                          "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
                          "Protocol: structured data and exception breakpoints for arbitrary classes. " \
-                         "Some tools are not yet available on DAP sessions.",
+                         "Not yet on DAP: trap-context auto-escape, Docker/remote file access, " \
+                         "breakpoint restore across sessions.",
           },
         },
         required: ["file"],

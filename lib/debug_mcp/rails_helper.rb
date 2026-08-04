@@ -7,11 +7,18 @@ module DebugMcp
   module RailsHelper
     module_function
 
+    # True when the client is a DAP-protocol session (DapSession). The
+    # helpers below branch on this: DAP evaluates structured expressions
+    # (JSON transport — no Base64, no `p`-output parsing), the console
+    # protocol keeps its original commands.
+    def dap_session?(client)
+      client.respond_to?(:dap?) && client.dap?
+    end
+
     # Verify that the connected process is a Rails application.
     # Raises SessionError if Rails is not defined.
     def require_rails!(client)
-      result = client.send_command("p defined?(Rails)")
-      unless result.strip.sub(/\A=> /, "").include?("constant")
+      unless rails_defined?(client)
         raise DebugMcp::SessionError, "Not a Rails application. This tool requires a connected Rails process."
       end
     end
@@ -19,10 +26,18 @@ module DebugMcp
     # Check if Rails is available without raising.
     # Returns true if the connected process has Rails loaded.
     def rails?(client)
-      result = client.send_command("p defined?(Rails)")
-      result.strip.sub(/\A=> /, "").include?("constant")
+      rails_defined?(client)
     rescue DebugMcp::Error
       false
+    end
+
+    def rails_defined?(client)
+      result = if dap_session?(client)
+        client.eval_expression("defined?(Rails)")
+      else
+        client.send_command("p defined?(Rails)")
+      end
+      result.to_s.include?("constant")
     end
 
     # Check if the client is in signal trap context.
@@ -39,6 +54,13 @@ module DebugMcp
     # Returns the cleaned string result, or nil if the script returned nil/empty.
     # Raises DebugMcp::Error on communication failure.
     def run_base64_script(client, code, timeout: 15)
+      # DAP requests are JSON, so the script needs no Base64/line encoding;
+      # eval_string fetches the exact result (evaluate responses are
+      # truncated display previews).
+      if dap_session?(client)
+        return client.eval_string(code, timeout: timeout)
+      end
+
       encoded = Base64.strict_encode64(code.encode(Encoding::UTF_8))
       command = "require 'base64'; eval(::Base64.decode64('#{encoded}').force_encoding('UTF-8'))"
       output = client.send_command(command, timeout: timeout)
@@ -69,6 +91,11 @@ module DebugMcp
       # so SourceTagging.wrap isn't applied here. Tools that take arbitrary
       # user expressions (evaluate_code, inspect_object) handle tagging
       # themselves at the call site.
+      # DAP: eval_string returns the exact #to_s (nil for nil/error), which
+      # matches the console path's cleaned `p` output for the simple value
+      # types these probes deal in.
+      return client.eval_string(expr) if dap_session?(client)
+
       result = client.send_command("p #{expr}")
       cleaned = result.strip.sub(/\A=> /, "")
       return nil if cleaned == "nil" || cleaned.empty?

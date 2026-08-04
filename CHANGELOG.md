@@ -4,6 +4,33 @@
 
 ### Features
 
+- **All remaining tools work on DAP sessions** — `trigger_request` (concurrent HTTP +
+  breakpoint wait, pending-response handoff to `continue_execution`, CSRF handling,
+  Rails log capture, and the structured Rails Events section), `inspect_object`,
+  `get_source`, and the `rails_*` tools now run natively on DAP. The shared helpers
+  (`RailsHelper.eval_expr` / `run_base64_script`, `NotificationsSubscriber`) became
+  protocol-aware, so both protocols use one code path at the tool level. Verified
+  end-to-end against a real Rails 8.1 + Puma app over DAP.
+
+- **Exact value fetching over DAP (`DapSession#eval_string`)** — DAP evaluate
+  responses are display previews truncated by the debug gem at ~180 chars
+  (`LimitedPP`), which silently corrupted long values (event JSON, file contents,
+  captured stdout). Values that must be exact are now staged base64-encoded in the
+  debuggee and fetched in under-the-cap slices, with a configurable byte cap.
+
+### Fixed
+
+- **Zeitwerk × signal-trap-context injection failure** — defining the Notifications
+  buffer module while paused in signal trap context (the state a DAP attach-pause
+  leaves a Rails process in) trips Zeitwerk's `const_added` mutex with ThreadError,
+  leaving behind an empty module that the idempotency guard then treated as
+  installed — permanently disabling Rails Events until process restart. The
+  subscriber now defers installation in trap context (retried automatically from
+  the next breakpoint stop, which runs in normal context) and the injection guard
+  checks for the buffer's methods, so a leftover empty module heals itself.
+  Note: the first `trigger_request` after a trap-context attach reports no Rails
+  Events section; subsequent requests get the full set.
+
 - **Experimental DAP sessions for the core debugging loop** — `connect` and `run_script`
   accept `protocol: "dap"`. On a DAP session the core tools run natively on the Debug
   Adapter Protocol: `evaluate_code` (stdout capture, error detection — no Base64/text
