@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **`DebugMcp::DapClient` — DAP (Debug Adapter Protocol) client foundation** — A new
+  client that speaks DAP to the debug gem over the same UNIX socket / TCP connection
+  the console protocol uses (the debug gem switches protocols based on the greeting,
+  so `rdbg --open` targets work unchanged). This is the first step of migrating
+  debug-mcp off the console UI protocol and its text-parsing/protocol-desync
+  workarounds. Not yet wired into the MCP tools.
+
+  Covered: initialize/attach/configurationDone handshake, frame-scoped `evaluate`,
+  line breakpoints (`setBreakpoints`), **arbitrary exception class catch via the
+  DAP-standard `exceptionOptions`** (requires a debug gem with `supportsExceptionOptions`;
+  subclasses are caught via ancestor matching like the console `catch` command),
+  stepping/continue/pause with `stopped`-event tracking, stackTrace/scopes/variables,
+  console command passthrough via the experimental `,COMMAND` evaluate syntax, and
+  output event collection. Duplicate attach-time `stopped` events (a debug gem race)
+  are deduplicated client-side.
+
 ## 0.2.0 — 2026-05-14
 
 ### Features
