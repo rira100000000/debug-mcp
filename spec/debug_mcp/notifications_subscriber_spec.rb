@@ -66,6 +66,18 @@ RSpec.describe DebugMcp::NotificationsSubscriber do
       allow(client).to receive(:send_command).and_raise(DebugMcp::Error.new("boom"))
       expect(described_class.fetch_by_request_id(client, "abc")).to eq([])
     end
+
+    it "reads the buffer without the injected Mutex (trap-context safe)" do
+      # Mutex#synchronize raises ThreadError in signal trap context, where
+      # the fetch runs after a no-breakpoint request re-pause. The fetch
+      # expression must read @buffer directly, not call the locked reader.
+      sent = nil
+      allow(client).to receive(:send_command) { |cmd| sent = cmd; "[]\n" }
+      described_class.fetch_by_request_id(client, "abc")
+
+      expect(sent).to include("instance_variable_get(:@buffer)")
+      expect(sent).not_to include("DebugMcpNotificationsBuffer.fetch_by_request_id")
+    end
   end
 
   describe ".fetch_since" do

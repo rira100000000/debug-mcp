@@ -212,19 +212,28 @@ module DebugMcp
       end
 
       # Fetch events for a request_id. Returns array of event hashes (symbolized keys).
+      #
+      # The buffer is read WITHOUT its Mutex: the fetch often runs while the
+      # process is re-paused in signal trap context, where Mutex#synchronize
+      # raises ThreadError (this silently dropped the whole Rails Events
+      # section for no-breakpoint requests). Lock-free reads are safe here —
+      # every debuggee thread is suspended during a debug eval, so nothing
+      # can mutate the buffer concurrently.
       def fetch_by_request_id(client, request_id)
         return [] unless request_id
 
         fetch_events(client,
           "defined?(::DebugMcpNotificationsBuffer) ? " \
-          "::DebugMcpNotificationsBuffer.fetch_by_request_id(#{request_id.inspect}).to_json : '[]'")
+          "::DebugMcpNotificationsBuffer.instance_variable_get(:@buffer)" \
+          ".select { |__e| __e[:request_id] == #{request_id.inspect} }.to_json : '[]'")
       end
 
       # Fetch events fired at-or-after the given timestamp.
       def fetch_since(client, timestamp)
         fetch_events(client,
           "defined?(::DebugMcpNotificationsBuffer) ? " \
-          "::DebugMcpNotificationsBuffer.fetch_since(#{timestamp.to_f}).to_json : '[]'")
+          "::DebugMcpNotificationsBuffer.instance_variable_get(:@buffer)" \
+          ".select { |__e| __e[:timestamp] >= #{timestamp.to_f} }.to_json : '[]'")
       end
 
       private

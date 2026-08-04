@@ -413,8 +413,10 @@ RSpec.describe "DAP tool branches" do
     end
 
     it "fetches events as exact JSON through eval_string" do
+      # The fetch reads @buffer lock-free (trap-context safe) and filters
+      # by request_id inline — see notifications_subscriber_spec.
       allow(session).to receive(:eval_string)
-        .with(/fetch_by_request_id\("req-1"\)/)
+        .with(/instance_variable_get\(:@buffer\).*"req-1"/)
         .and_return('[{"name":"sql.active_record","request_id":"req-1"}]')
 
       events = described_class.fetch_by_request_id(session, "req-1")
