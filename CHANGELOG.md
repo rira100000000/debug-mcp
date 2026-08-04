@@ -4,6 +4,20 @@
 
 ### Features
 
+- **Experimental DAP sessions for the core debugging loop** — `connect` and `run_script`
+  accept `protocol: "dap"`. On a DAP session the core tools run natively on the Debug
+  Adapter Protocol: `evaluate_code` (stdout capture, error detection — no Base64/text
+  parsing), `set_breakpoint` (line via `setBreakpoints`, **exception classes via the
+  DAP-standard `exceptionOptions`** with subclass matching, method via the `,break`
+  passthrough), `remove_breakpoint`, `next`/`step`/`finish`/`continue_execution` with
+  structured stop reports and exit messages, `get_context` (stackTrace/scopes/variables),
+  `run_debug_command` (`,COMMAND` passthrough), `read_file`/`list_files`, and
+  `disconnect` (the debug gem itself clears breakpoints and resumes on DAP disconnect).
+  Not yet on DAP: `trigger_request`, `inspect_object`, `get_source`, and the `rails_*`
+  tools — they return a clear message and the console protocol remains the default.
+  Implemented as `DebugMcp::DapSession` (breakpoint registry with stable numbering,
+  rendering) on top of `DapClient`; console code paths are unchanged.
+
 - **`DebugMcp::DapClient` — DAP (Debug Adapter Protocol) client foundation** — A new
   client that speaks DAP to the debug gem over the same UNIX socket / TCP connection
   the console protocol uses (the debug gem switches protocols based on the greeting,

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -32,6 +33,14 @@ module DebugMcp
       class << self
         def call(session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
+
+          if DapToolSupport.dap_session?(client)
+            return DapToolSupport.stop_response(
+              client, client.step_over,
+              exit_header: "Program exited during step.",
+              running_message: DapToolSupport::RUNNING_AFTER_STEP,
+            )
+          end
 
           output = client.send_command("next")
 

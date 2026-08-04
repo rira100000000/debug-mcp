@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 require_relative "../rails_helper"
 
 module DebugMcp
@@ -36,6 +37,10 @@ module DebugMcp
       class << self
         def call(target:, session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
+          if DapToolSupport.dap_session?(client)
+            return DapToolSupport.unsupported("get_source", alternative: "Use evaluate_code with Method#source_location, or read the file directly.")
+          end
+
           client.auto_repause!
 
           if target.include?("#") || target.include?(".")

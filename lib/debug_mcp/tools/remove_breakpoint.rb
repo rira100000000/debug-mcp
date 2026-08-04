@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -64,6 +65,12 @@ module DebugMcp
         def call(all: nil, breakpoint_number: nil, file: nil, line: nil, method: nil, exception_class: nil, session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
           manager = server_context[:session_manager]
+
+          if DapToolSupport.dap_session?(client)
+            return call_dap(client, all: all, breakpoint_number: breakpoint_number,
+                            file: file, line: line, method: method, exception_class: exception_class)
+          end
+
           client.auto_repause!
 
           if all
@@ -86,6 +93,27 @@ module DebugMcp
         end
 
         private
+
+        # DAP path: the DapSession breakpoint registry owns the numbering,
+        # so lookups don't need info-breakpoints text parsing.
+        def call_dap(client, all: nil, breakpoint_number: nil, file: nil, line: nil,
+                     method: nil, exception_class: nil)
+          result = if all
+            client.remove_all_breakpoints
+          elsif exception_class || method || (file && line)
+            client.remove_breakpoints_by(file: file, line: line, method: method,
+                                         exception_class: exception_class)
+          elsif breakpoint_number
+            client.remove_breakpoint(breakpoint_number)
+          else
+            { text: "Error: Provide 'all: true', 'file' + 'line', 'method', " \
+                    "'exception_class', or 'breakpoint_number'." }
+          end
+
+          MCP::Tool::Response.new([{ type: "text", text: result[:text] }])
+        rescue DebugMcp::Error => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+        end
 
         def remove_all_breakpoints(client, manager)
           bp_list = client.send_command("info breakpoints")

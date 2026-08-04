@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 require_relative "../pending_http_helper"
 require_relative "../source_tagging"
 
@@ -35,6 +36,10 @@ module DebugMcp
       class << self
         def call(expression:, session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
+          if DapToolSupport.dap_session?(client)
+            return DapToolSupport.unsupported("inspect_object", alternative: "Use evaluate_code to inspect values on DAP sessions.")
+          end
+
           client.auto_repause!
 
           parts = []

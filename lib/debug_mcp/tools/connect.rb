@@ -68,6 +68,15 @@ module DebugMcp
             description: "If true, forces cleanup of any existing connection and uses a longer timeout. " \
                          "Use when a previous session left the debug gem stuck. Default: false.",
           },
+          protocol: {
+            type: "string",
+            enum: %w[console dap],
+            description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
+                         "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
+                         "Protocol: structured data, exception breakpoints for arbitrary classes, " \
+                         "and uniform pause for local/remote targets. Some tools are not yet " \
+                         "available on DAP sessions (trigger_request, inspect_object, rails_*).",
+          },
         },
       )
 
@@ -75,8 +84,14 @@ module DebugMcp
         FORCE_RESET_CONNECT_TIMEOUT = 30
 
         def call(path: nil, host: nil, port: nil, session_id: nil, remote: nil,
-                 restore_breakpoints: nil, auto_escape: nil, force_reset: nil, server_context:)
+                 restore_breakpoints: nil, auto_escape: nil, force_reset: nil,
+                 protocol: nil, server_context:)
           manager = server_context[:session_manager]
+
+          if protocol.to_s == "dap"
+            return call_dap(manager, path: path, host: host, port: port,
+                            session_id: session_id, force_reset: force_reset)
+          end
 
           # Force reset: clean up existing sessions aggressively before reconnecting
           if force_reset
@@ -253,6 +268,50 @@ module DebugMcp
         end
 
         private
+
+        # DAP path: the handshake pauses the target via a server-side SIGURG
+        # (works identically for local and remote processes), so none of the
+        # console path's signal/wake machinery is needed. Trap-context
+        # auto-escape and Rails-specific setup are not yet ported.
+        def call_dap(manager, path: nil, host: nil, port: nil, session_id: nil, force_reset: nil)
+          # Same socket auto-discovery as the console path.
+          if path.nil? && port.nil?
+            sessions = DebugClient.list_sessions
+            case sessions.size
+            when 0
+              return MCP::Tool::Response.new([{ type: "text", text:
+                "Error: No debug sessions found. Start a Ruby process with: rdbg --open <script.rb>" }])
+            when 1
+              path = sessions.first[:path]
+            else
+              paths = sessions.map { |s| "  PID #{s[:pid]}: #{s[:path]}" }.join("\n")
+              return MCP::Tool::Response.new([{ type: "text", text:
+                "Error: Multiple debug sessions found. Specify a path:\n#{paths}" }])
+            end
+          end
+
+          result = manager.connect(
+            session_id: session_id,
+            path: path,
+            host: host,
+            port: port,
+            protocol: :dap,
+            connect_timeout: force_reset ? FORCE_RESET_CONNECT_TIMEOUT : nil,
+          )
+
+          text = "Connected to debug session (protocol: DAP)"
+          text += " — PID: #{result[:pid]}" if result[:pid]
+          text += "\nSession ID: #{result[:session_id]}"
+          text += "\n\n#{result[:output]}" if result[:output]
+          text += "\n\nNote (experimental DAP session): trigger_request, inspect_object, " \
+                  "get_source, and the rails_* tools are not yet available. " \
+                  "Exception breakpoints support arbitrary classes " \
+                  "(set_breakpoint(exception_class: 'YourError'))."
+
+          MCP::Tool::Response.new([{ type: "text", text: text }])
+        rescue DebugMcp::Error => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+        end
 
         # Resolve the target PID before connecting.
         # Used to detect listen ports pre-connect so we can wake IO-blocked processes.

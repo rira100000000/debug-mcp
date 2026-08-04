@@ -2,6 +2,7 @@
 
 require "mcp"
 require_relative "../client_cleanup"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -47,6 +48,11 @@ module DebugMcp
           rescue DebugMcp::Error
             return MCP::Tool::Response.new([{ type: "text",
               text: "No active session to disconnect." }])
+          end
+
+          if DapToolSupport.dap_session?(client)
+            return call_dap(client, manager, session_id: session_id, force: force,
+                            pid: pid, has_process: has_process)
           end
 
           if force
@@ -159,6 +165,31 @@ module DebugMcp
         end
 
         private
+
+        # DAP path: the debug gem's disconnect handler clears all breakpoints
+        # and resumes the debuggee, so no console-style cleanup pass is needed.
+        def call_dap(client, manager, session_id:, force:, pid:, has_process:)
+          process_killed = false
+          if has_process && pid
+            begin
+              Process.kill("TERM", pid.to_i)
+              process_killed = true
+            rescue Errno::ESRCH, Errno::EPERM
+              # Process already exited
+            end
+          end
+
+          client.close_socket if force # skip the protocol disconnect entirely
+          manager.disconnect(session_id)
+
+          text = force ? "Force-disconnected from session (protocol cleanup skipped)." : "Disconnected from session."
+          text += " Process #{pid} terminated." if process_killed
+          unless has_process || force
+            text += "\nBreakpoints were cleared and the process was resumed by the debug gem."
+          end
+          text += "\n\nUse 'run_script' or 'connect' to start a new debug session."
+          MCP::Tool::Response.new([{ type: "text", text: text }])
+        end
 
         def best_effort_cleanup(client)
           ClientCleanup.cleanup_and_resume(client, deadline: Time.now + CLEANUP_DEADLINE)

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 require "net/http"
 require "securerandom"
 require "uri"
@@ -126,6 +127,11 @@ module DebugMcp
           subscriber_ready = false
           begin
             client = manager.client(session_id)
+            if DapToolSupport.dap_session?(client)
+              return DapToolSupport.unsupported("trigger_request",
+                alternative: "Send the HTTP request with your own tools (e.g., curl) after " \
+                             "setting breakpoints, then use continue_execution to wait for the stop.")
+            end
             # Recover paused state if a previous timeout left @paused=false
             # while the process is actually still paused in the debugger.
             begin

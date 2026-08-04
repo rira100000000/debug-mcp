@@ -38,18 +38,28 @@ module DebugMcp
     #   the target PID is unknown until after connecting (unlike Unix sockets where
     #   the PID is encoded in the socket filename).
     def connect(session_id: nil, path: nil, host: nil, port: nil, remote: nil,
-                connect_timeout: nil, pre_cleanup_pid: nil, pre_cleanup_port: nil, &on_initial_timeout)
+                connect_timeout: nil, pre_cleanup_pid: nil, pre_cleanup_port: nil,
+                protocol: nil, &on_initial_timeout)
       # Pre-cleanup: disconnect existing sessions for the same PID/session_id/port
       # BEFORE establishing a new connection. The old session's socket occupies
       # the debug gem, so the new connect() would timeout if not cleaned up first.
       pre_cleanup(session_id: session_id, pid: pre_cleanup_pid, port: pre_cleanup_port)
 
-      client = DebugClient.new
-      result = client.connect(path: path, host: host, port: port, remote: remote,
-                              connect_timeout: connect_timeout, &on_initial_timeout)
+      if protocol.to_s == "dap"
+        # remote:false means the debuggee shares this machine's file system
+        # (localfs) even over TCP — e.g. run_script's spawned processes.
+        localfs = remote.nil? ? nil : !remote
+        client = DapSession.connect(path: path, host: host, port: port,
+                                    localfs: localfs, connect_timeout: connect_timeout)
+        result = { success: true, pid: client.pid, output: client.initial_stop_report }
+      else
+        client = DebugClient.new
+        result = client.connect(path: path, host: host, port: port, remote: remote,
+                                connect_timeout: connect_timeout, &on_initial_timeout)
+      end
 
       now = Time.now
-      sid = session_id || "session_#{client.pid}"
+      sid = session_id || "session_#{client.pid || "dap-#{client.object_id}"}"
 
       @mutex.synchronize do
         # Clean up existing session with the same sid (socket leak prevention)
@@ -134,6 +144,17 @@ module DebugMcp
       # At shutdown, thread safety is not a concern.
       has_connect_sessions = false
       @sessions.each_value do |info|
+        # DAP sessions: a single fire-and-forget disconnect request makes
+        # the debug gem clear all breakpoints and resume the debuggee.
+        # write_request_raw avoids Mutex#synchronize (illegal in trap context).
+        if info.client.dap?
+          unless info.client.wait_thread
+            info.client.emergency_disconnect
+            has_connect_sessions = true
+          end
+          next
+        end
+
         # Resume connect sessions (no wait_thread) so the target process
         # doesn't stay stuck at the debugger prompt after we disconnect.
         unless info.client.wait_thread
@@ -160,7 +181,13 @@ module DebugMcp
       # One sleep for all sessions — give debug gems time to process continue
       sleep 0.3 if has_connect_sessions
       @sessions.each_value do |info|
-        info.client.disconnect rescue nil
+        if info.client.dap?
+          # The disconnect request was already written above; just close.
+          # DapSession#disconnect would take a Mutex, which is illegal here.
+          info.client.close_socket rescue nil
+        else
+          info.client.disconnect rescue nil
+        end
       end
       @sessions.clear
       @default_session_id = nil
@@ -187,7 +214,10 @@ module DebugMcp
     end
 
     # Restore recorded breakpoints on a client. Returns an array of results.
+    # Specs are console command strings, so DAP sessions skip restoration.
     def restore_breakpoints(client)
+      return [] if client.dap?
+
       specs = @mutex.synchronize { @breakpoint_specs.dup }
       return [] if specs.empty?
 
@@ -374,6 +404,9 @@ module DebugMcp
     def resume_before_disconnect(info)
       return unless info.client.connected?
       return if info.client.wait_thread # run_script sessions don't need resume
+      # DAP: the disconnect call that follows makes the debug gem clear all
+      # breakpoints and resume the debuggee — no manual resume needed.
+      return if info.client.dap?
 
       client = info.client
 

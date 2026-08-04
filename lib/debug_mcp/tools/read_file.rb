@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 require_relative "../rails_helper"
 
 module DebugMcp
@@ -196,8 +197,13 @@ module DebugMcp
 
         def remote_cwd(server_context)
           client = server_context[:session_manager].client
-          client.auto_repause!
-          result = client.send_command("p Dir.pwd")
+
+          result = if DapToolSupport.dap_session?(client)
+            client.eval_expression("Dir.pwd", timeout: 5)
+          else
+            client.auto_repause!
+            client.send_command("p Dir.pwd")
+          end
           cleaned = result.strip.sub(/\A=> /, "")
           return nil if cleaned == "nil" || cleaned.empty?
 

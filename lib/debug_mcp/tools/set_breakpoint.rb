@@ -2,6 +2,7 @@
 
 require "mcp"
 require "base64"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -66,6 +67,12 @@ module DebugMcp
         def call(file: nil, line: nil, method: nil, exception_class: nil, condition: nil, one_shot: nil, session_id: nil, server_context:)
           manager = server_context[:session_manager]
           client = manager.client(session_id)
+
+          if DapToolSupport.dap_session?(client)
+            return call_dap(client, file: file, line: line, method: method,
+                            exception_class: exception_class, condition: condition, one_shot: one_shot)
+          end
+
           client.auto_repause!
 
           if exception_class
@@ -85,6 +92,40 @@ module DebugMcp
         end
 
         private
+
+        # DAP path: line breakpoints go through setBreakpoints, exception
+        # breakpoints through the DAP-standard exceptionOptions (arbitrary
+        # classes, subclasses included), and method breakpoints through the
+        # `,break` console passthrough (the debug gem's DAP
+        # setFunctionBreakpoints is a no-op). The DapSession registry owns
+        # breakpoint numbering.
+        def call_dap(client, file: nil, line: nil, method: nil, exception_class: nil,
+                     condition: nil, one_shot: nil)
+          result = if exception_class
+            client.set_catch_breakpoint(exception_class)
+          elsif method
+            r = client.set_method_breakpoint(method, condition: condition)
+            if one_shot && !r[:error]
+              r[:text] += "\nNote: one_shot is not supported for method breakpoints on DAP sessions."
+            end
+            r
+          elsif file && line
+            client.set_line_breakpoint(file, line, condition: condition, one_shot: one_shot)
+          else
+            { text: "Error: Provide 'file' + 'line' for a line breakpoint, " \
+                    "'method' for a method breakpoint (e.g., 'User#save'), " \
+                    "or 'exception_class' for an exception breakpoint." }
+          end
+
+          text = result[:text]
+          if condition && !result[:error] && (warning = client.validate_condition_syntax(condition))
+            text += "\n\n#{warning}"
+          end
+
+          MCP::Tool::Response.new([{ type: "text", text: text }])
+        rescue DebugMcp::Error => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+        end
 
         def set_line_breakpoint(client, manager, file, line, condition: nil, one_shot: nil)
           command = "break #{file}:#{line}"

@@ -41,6 +41,12 @@ module DebugMcp
       @connected && @socket && !@socket.closed?
     end
 
+    # Console-protocol client. DAP sessions (DapSession) return true here;
+    # tools use this to pick their protocol-specific path.
+    def dap?
+      false
+    end
+
     # Connect to a debug session via Unix domain socket or TCP.
     # Accepts an optional block (&on_initial_timeout) that is called when the
     # initial read_until_input times out. This allows the caller to wake an

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -33,9 +34,30 @@ module DebugMcp
       )
 
       class << self
+        # Commands that resume execution. On DAP sessions these must go
+        # through the dedicated tools so the session's stop-state tracking
+        # stays consistent.
+        DAP_RESUME_COMMANDS = /\A(c|continue|n|next|s|step|fin|finish)\b/
+
         def call(command:, session_id: nil, server_context:)
           manager = server_context[:session_manager]
           client = manager.client(session_id)
+
+          if DapToolSupport.dap_session?(client)
+            if command.strip.match?(DAP_RESUME_COMMANDS)
+              return MCP::Tool::Response.new([{ type: "text", text:
+                "Error: '#{command.strip}' resumes execution. On DAP sessions use the dedicated tools " \
+                "(continue_execution, next, step, finish) so the session state stays consistent." }])
+            end
+            begin
+              output = client.run_debug_command(command)
+              output = "(no output)" if output.strip.empty?
+              return MCP::Tool::Response.new([{ type: "text", text: output }])
+            rescue DebugMcp::Error => e
+              return MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+            end
+          end
+
           client.auto_repause!
 
           output = client.send_command(command)

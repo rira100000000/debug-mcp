@@ -1,0 +1,314 @@
+# frozen_string_literal: true
+
+require_relative "../support/fake_dap_server"
+
+RSpec.describe DebugMcp::DapSession do
+  after do
+    @session&.client&.hard_close
+    @server&.close
+  end
+
+  DEFAULT_FRAME = { id: 11, name: "<main>", line: 3, source: { path: "/tmp/dap-session-spec.rb" } }.freeze
+
+  # Scripted server covering the requests DapSession issues. evaluate_map
+  # maps expression patterns to result strings (or procs); on_request runs
+  # first and wins by returning true.
+  def start_session(evaluate_map: {}, frame: DEFAULT_FRAME, on_request: nil, pause: true)
+    @server = FakeDapServer.new do |srv, req|
+      handled = on_request&.call(srv, req)
+      next true if handled
+
+      case req["command"]
+      when "configurationDone"
+        srv.send_response(req)
+        srv.send_event("stopped", { reason: "pause", threadId: 1, allThreadsStopped: true })
+        true
+      when "stackTrace"
+        srv.send_response(req, body: { stackFrames: [frame] })
+        true
+      when "scopes"
+        srv.send_response(req, body: { scopes: [{ name: "Local variables", variablesReference: 100 }] })
+        true
+      when "variables"
+        ref = req.dig("arguments", "variablesReference")
+        vars = if ref == 100
+          [
+            { name: "a", value: "1", type: "Integer", variablesReference: 0 },
+            { name: "%self", value: "main", type: "Object", variablesReference: 200 },
+          ]
+        else
+          [{ name: "@greeting", value: '"hi"', type: "String", variablesReference: 0 }]
+        end
+        srv.send_response(req, body: { variables: vars })
+        true
+      when "setBreakpoints"
+        bps = req.dig("arguments", "breakpoints") || []
+        srv.send_response(req, body: { breakpoints: bps.map { { verified: true } } })
+        true
+      when "setExceptionBreakpoints"
+        opts = req.dig("arguments", "exceptionOptions") || []
+        filters = req.dig("arguments", "filters") || []
+        srv.send_response(req, body: { breakpoints: (filters + opts).map { { verified: true } } })
+        true
+      when "evaluate"
+        expr = req.dig("arguments", "expression")
+        entry = evaluate_map.find { |pattern, _| pattern === expr }
+        result = entry ? entry[1] : "nil"
+        result = result.call(expr) if result.respond_to?(:call)
+        srv.send_response(req, body: { result: result, variablesReference: 0 })
+        true
+      else
+        false
+      end
+    end
+
+    @session = DebugMcp::DapSession.connect(path: @server.path, pause: pause)
+  end
+
+  describe ".connect" do
+    it "detects the target PID via evaluate" do
+      session = start_session(evaluate_map: { /Process\.pid/ => "4242" })
+
+      expect(session.pid).to eq(4242)
+      expect(session.paused).to be true
+      expect(session.dap?).to be true
+    end
+
+    it "renders an initial stop report with a source snippet" do
+      file = File.join(Dir.mktmpdir("dap-session"), "t.rb")
+      File.write(file, "a = 1\nb = 2\nc = a + b\nputs c\n")
+      frame = { id: 1, name: "<main>", line: 3, source: { path: file } }
+
+      session = start_session(frame: frame)
+      report = session.initial_stop_report
+
+      expect(report).to include("process paused")
+      expect(report).to include("<main> at #{file}:3")
+      expect(report).to include("=> 3| c = a + b")
+    end
+  end
+
+  describe "#eval_code" do
+    it "returns the value and captured stdout" do
+      session = start_session(evaluate_map: {
+        /\A\$__debug_mcp_err = nil; begin;/ => "6",
+        /\$__debug_mcp_cap \? \$__debug_mcp_cap\.string : nil/ => '"out!\n"',
+      })
+
+      result = session.eval_code("puts 'out!'; 2 * 3")
+
+      expect(result[:value]).to eq("6")
+      expect(result[:stdout]).to eq("out!\n")
+      expect(result[:error]).to be_nil
+    end
+
+    it "reports errors raised by the code" do
+      session = start_session(evaluate_map: {
+        /\A\$__debug_mcp_err\z/ => '"RuntimeError: kaboom"',
+      })
+
+      result = session.eval_code("raise 'kaboom'")
+
+      expect(result[:error]).to eq("RuntimeError: kaboom")
+    end
+
+    it "suspends catch breakpoints during evaluation and restores them" do
+      session = start_session
+      session.set_catch_breakpoint("MyError")
+
+      session.eval_code("1 + 1")
+
+      requests = @server.requests("setExceptionBreakpoints")
+      # 1: initial set, 2: suspend (empty), 3: restore
+      expect(requests.size).to eq(3)
+      expect(requests[1].dig("arguments", "exceptionOptions")).to eq([])
+      expect(requests[2].dig("arguments", "exceptionOptions").first.dig("path", 0, "names")).to eq(["MyError"])
+    end
+
+    it "wraps events with SourceTagging so debug evals are distinguishable" do
+      seen = nil
+      session = start_session(evaluate_map: {
+        /\A\$__debug_mcp_err = nil; begin;/ => ->(expr) {
+          seen = expr
+          "1"
+        },
+      })
+
+      session.eval_code("1")
+
+      expect(seen).to include("_debug_mcp_event_source")
+    end
+  end
+
+  describe "breakpoint registry" do
+    it "assigns its own numbers and re-sends the full per-file set" do
+      session = start_session
+
+      r1 = session.set_line_breakpoint("/tmp/app.rb", 10)
+      r2 = session.set_line_breakpoint("/tmp/app.rb", 20, condition: "x > 1")
+
+      expect(r1[:text]).to include("#1  BP - Line  /tmp/app.rb:10")
+      expect(r2[:text]).to include("#2  BP - Line  /tmp/app.rb:20")
+
+      last = @server.requests("setBreakpoints").last["arguments"]
+      expect(last["breakpoints"]).to eq([
+        { "line" => 10 },
+        { "line" => 20, "condition" => "x > 1" },
+      ])
+    end
+
+    it "detects duplicate line breakpoints" do
+      session = start_session
+      session.set_line_breakpoint("/tmp/app.rb", 10)
+
+      result = session.set_line_breakpoint("/tmp/app.rb", 10)
+
+      expect(result[:text]).to include("Already set")
+      expect(session.breakpoint_count).to eq(1)
+    end
+
+    it "sets catch breakpoints via exceptionOptions" do
+      session = start_session
+
+      result = session.set_catch_breakpoint("ActiveRecord::RecordNotFound")
+
+      expect(result[:text]).to include('BP - Catch  "ActiveRecord::RecordNotFound"')
+      args = @server.requests("setExceptionBreakpoints").last["arguments"]
+      expect(args["exceptionOptions"]).to eq([
+        { "path" => [{ "names" => ["ActiveRecord::RecordNotFound"] }], "breakMode" => "always" },
+      ])
+    end
+
+    it "sets method breakpoints through the ,break passthrough" do
+      session = start_session(on_request: lambda { |srv, req|
+        expr = req.dig("arguments", "expression")
+        next false unless req["command"] == "evaluate" && expr&.start_with?(",")
+
+        srv.send_response(req, body: { result: "(rdbg:command) #{expr[1..]}", variablesReference: 0 })
+        srv.send_event("output", { category: "console", output: "#0  BP - Method  User#save at /app/user.rb:5\n" })
+        true
+      })
+
+      result = session.set_method_breakpoint("User#save")
+
+      expect(result[:text]).to include("BP - Method  User#save")
+      expect(@server.requests("evaluate").map { |r| r.dig("arguments", "expression") })
+        .to include(",break User#save")
+    end
+
+    it "removes a line breakpoint and re-syncs the file's set" do
+      session = start_session
+      session.set_line_breakpoint("/tmp/app.rb", 10)
+      session.set_line_breakpoint("/tmp/app.rb", 20)
+
+      result = session.remove_breakpoint(1)
+
+      expect(result[:text]).to include("Deleted breakpoint #1")
+      last = @server.requests("setBreakpoints").last["arguments"]
+      expect(last["breakpoints"]).to eq([{ "line" => 20 }])
+      expect(session.breakpoints_text).to include("#2")
+      expect(session.breakpoints_text).not_to include("#1")
+    end
+
+    it "removes breakpoints by named criteria" do
+      session = start_session
+      session.set_line_breakpoint("/tmp/app.rb", 10)
+      session.set_catch_breakpoint("MyError")
+
+      result = session.remove_breakpoints_by(exception_class: "MyError")
+
+      expect(result[:text]).to include("Deleted breakpoint #2")
+      expect(@server.requests("setExceptionBreakpoints").last.dig("arguments", "exceptionOptions")).to eq([])
+    end
+
+    it "reports unknown numbers with the current listing" do
+      session = start_session
+
+      result = session.remove_breakpoint(99)
+
+      expect(result[:error]).to be true
+      expect(result[:text]).to include("not found")
+    end
+  end
+
+  describe "execution control" do
+    it "auto-removes one-shot breakpoints when their location is hit" do
+      dir = Dir.mktmpdir("dap-session")
+      file = File.join(dir, "loop.rb")
+      File.write(file, "3.times do |i|\n  puts i\nend\n")
+      frame = { id: 1, name: "block", line: 2, source: { path: file } }
+
+      session = start_session(frame: frame, on_request: lambda { |srv, req|
+        next false unless req["command"] == "continue"
+
+        srv.send_response(req)
+        srv.send_event("stopped", { reason: "breakpoint", threadId: 1 })
+        true
+      })
+      session.set_line_breakpoint(file, 2, one_shot: true)
+
+      result = session.continue_execution(timeout: 5)
+      handled = session.handle_stop_outcome(result)
+
+      expect(handled[:type]).to eq(:stopped)
+      expect(handled[:text]).to include("one-shot breakpoint #1 was hit and removed")
+      expect(session.breakpoint_count).to eq(0)
+      expect(@server.requests("setBreakpoints").last.dig("arguments", "breakpoints")).to eq([])
+    end
+
+    it "builds an exit message when the session terminates" do
+      session = start_session(on_request: lambda { |srv, req|
+        next false unless req["command"] == "continue"
+
+        srv.send_response(req)
+        srv.send_event("exited", { exitCode: 0 })
+        srv.send_event("terminated")
+        true
+      })
+
+      result = session.continue_execution(timeout: 5)
+      handled = session.handle_stop_outcome(result, exit_header: "Program finished execution.")
+
+      expect(handled[:type]).to eq(:terminated)
+      expect(handled[:text]).to include("Program finished execution.")
+    end
+  end
+
+  describe "#context_text" do
+    it "renders location, variables, call stack, and breakpoints" do
+      dir = Dir.mktmpdir("dap-session")
+      file = File.join(dir, "ctx.rb")
+      File.write(file, "a = 1\nb = 2\nc = a + b\n")
+      frame = { id: 11, name: "<main>", line: 3, source: { path: file } }
+
+      session = start_session(frame: frame)
+      session.set_line_breakpoint(file, 3)
+
+      text = session.context_text
+
+      expect(text).to include("=== Current Location ===")
+      expect(text).to include("<main> at #{file}:3")
+      expect(text).to include("=== Local Variables ===").and include("a = 1 (Integer)")
+      expect(text).to include("=== Instance Variables ===").and include('@greeting = "hi"')
+      expect(text).to include("=== Call Stack ===").and include("#0  <main>")
+      expect(text).to include("=== Breakpoints ===").and include("#1  BP - Line")
+    end
+  end
+
+  describe "#validate_condition_syntax" do
+    it "returns nil for valid conditions" do
+      session = start_session
+      expect(session.validate_condition_syntax("x > 1")).to be_nil
+    end
+
+    it "returns a warning for syntax errors" do
+      session = start_session(evaluate_map: {
+        /InstructionSequence\.compile/ => '"syntax error, unexpected end-of-input"',
+      })
+
+      warning = session.validate_condition_syntax("x >")
+
+      expect(warning).to include("WARNING: Condition may have a syntax error")
+    end
+  end
+end

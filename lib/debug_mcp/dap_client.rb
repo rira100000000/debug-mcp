@@ -154,6 +154,27 @@ module DebugMcp
       @mutex.synchronize { send_request(command, arguments, timeout: timeout) }
     end
 
+    # Fire-and-forget request write WITHOUT taking the mutex or reading the
+    # response. Only for shutdown paths that may run in signal trap context,
+    # where Mutex#synchronize raises ThreadError. Never raises.
+    def write_request_raw(command, arguments = nil)
+      return unless @socket && !@socket.closed?
+
+      seq = (@seq += 1)
+      msg = { seq: seq, type: "request", command: command }
+      msg[:arguments] = arguments unless arguments.nil?
+      json = JSON.generate(msg)
+      @socket.write("Content-Length: #{json.bytesize}\r\n\r\n#{json}".b)
+      @socket.flush
+    rescue StandardError
+      # Best-effort by design
+    end
+
+    # Close the socket without any protocol exchange. Safe in any state.
+    def hard_close
+      abort_connection
+    end
+
     # Evaluate a Ruby expression in the context of a stack frame.
     # DAP evaluation requires a frameId that is only issued via stackTrace,
     # so when frame_id is omitted the current thread's top frame is fetched

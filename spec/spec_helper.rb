@@ -22,6 +22,7 @@ end
 # Helper to build a mock DebugClient
 def build_mock_client(connected: true, pid: "12345", paused: true, trap_context: false, remote: false, port: nil)
   client = instance_double(DebugMcp::DebugClient,
+    dap?: false,
     connected?: connected,
     pid: pid,
     paused: paused,
@@ -83,6 +84,32 @@ def build_mock_manager(client: nil)
     success: true, pid: "12345", output: "stopped at line 1", session_id: "session_12345",
   })
   manager
+end
+
+# Helper to build a mock DapSession (DAP-protocol session)
+def build_mock_dap_session(connected: true, pid: 12_345, paused: true)
+  session = instance_double(DebugMcp::DapSession,
+    dap?: true,
+    remote: false,
+    connected?: connected,
+    pid: pid,
+    paused: paused,
+    wait_thread: nil,
+    stdout_file: nil,
+    stderr_file: nil,
+    script_file: nil,
+    script_args: nil,
+    pending_http: nil,
+    listen_ports: [],
+    breakpoint_count: 0,
+  )
+  allow(session).to receive(:process_finished?).and_return(false)
+  allow(session).to receive(:read_stdout_output).and_return(nil)
+  allow(session).to receive(:read_stderr_output).and_return(nil)
+  allow(session).to receive(:disconnect)
+  allow(session).to receive(:close_socket)
+  allow(session).to receive(:validate_condition_syntax).and_return(nil)
+  session
 end
 
 # Helper to extract text from MCP::Tool::Response

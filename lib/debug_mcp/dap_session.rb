@@ -1,0 +1,700 @@
+# frozen_string_literal: true
+
+require_relative "dap_client"
+require_relative "source_tagging"
+
+module DebugMcp
+  # Tool-facing semantics on top of DapClient.
+  #
+  # DapClient speaks the protocol; DapSession owns everything the MCP tools
+  # need beyond raw requests: a breakpoint registry with stable numbering
+  # (DAP's setBreakpoints replaces the whole per-file set, so something has
+  # to remember it), code evaluation with stdout capture and error
+  # detection, and text rendering of stops/contexts for the agent.
+  #
+  # SessionManager stores a DapSession in the same slot a DebugClient
+  # occupies for console sessions, so this class also exposes the small
+  # surface SessionManager and ExitMessageBuilder rely on (pid, paused,
+  # connected?, wait_thread, stdout_file, ...).
+  class DapSession
+    EVAL_TIMEOUT = 15
+    CONTINUE_TIMEOUT = 30
+
+    # Pattern for detecting framework/gem frames in call stacks (kept in
+    # sync with Tools::GetContext::FRAMEWORK_PATH_PATTERN).
+    FRAMEWORK_PATH_PATTERN = %r{/gems/|/\.rbenv/|/\.bundle/|/vendor/bundle/|\[C\]|/ruby/\d}
+
+    Breakpoint = Struct.new(:number, :type, :file, :line, :spec, :condition, :one_shot, :verified,
+                            keyword_init: true)
+
+    attr_reader :client, :port
+    attr_accessor :stdout_file, :stderr_file, :wait_thread, :script_file, :script_args,
+      :listen_ports, :pending_http
+
+    # Connect to a debug gem socket in DAP mode and detect the target PID.
+    # localfs: whether the debuggee shares this machine's file system (nil =
+    # DapClient's default: true for UNIX sockets, false for TCP). Local
+    # processes reached via TCP (e.g. run_script) must pass true, or the
+    # debug gem cannot map source paths for breakpoints.
+    def self.connect(path: nil, host: nil, port: nil, pause: true, connect_timeout: nil,
+                     localfs: nil, initial_stop_wait: DapClient::INITIAL_STOP_WAIT)
+      client = DapClient.new
+      result = client.connect(path: path, host: host, port: port, pause: pause,
+                              localfs: localfs,
+                              timeout: connect_timeout || DapClient::DEFAULT_TIMEOUT,
+                              initial_stop_wait: initial_stop_wait)
+      new(client, initial_stop: result[:stopped], port: port, socket_path: path)
+    end
+
+    def initialize(client, initial_stop: nil, port: nil, socket_path: nil)
+      @client = client
+      @initial_stop = initial_stop
+      @port = port&.to_i
+      @breakpoints = {}
+      @next_bp_number = 1
+      @listen_ports = []
+      detect_pid(socket_path)
+      # Discard the handshake output (the debug gem's REPL welcome banner)
+      # so it doesn't pollute later stop/exit reports.
+      @client.take_output
+    end
+
+    def dap?
+      true
+    end
+
+    # Remote (different PID namespace / file system) DAP sessions are not
+    # yet supported — read_file/list_files always use local file access.
+    def remote
+      false
+    end
+
+    # --- SessionManager / ExitMessageBuilder compatibility -----------------
+
+    def pid
+      @pid
+    end
+
+    def connected?
+      @client.connected?
+    end
+
+    def paused
+      @client.stopped?
+    end
+
+    def process_finished?(timeout: 1)
+      return true if @client.terminated?
+      return false unless wait_thread
+
+      wait_thread.join(timeout)
+      !wait_thread.alive?
+    end
+
+    def read_stdout_output
+      read_captured_file(@stdout_file)
+    end
+
+    def read_stderr_output
+      read_captured_file(@stderr_file)
+    end
+
+    # Full disconnect: the debug gem's DAP disconnect handler clears all
+    # breakpoints and resumes the debuggee, so no manual cleanup pass is
+    # needed (unlike the console protocol's ClientCleanup).
+    def disconnect
+      @client.disconnect
+      cleanup_captured_files
+      true
+    end
+
+    # Shutdown path for signal trap context, where Mutex#synchronize (used
+    # by every normal DapClient request) raises ThreadError. Writes the
+    # disconnect request fire-and-forget and closes the socket.
+    def emergency_disconnect
+      @client.write_request_raw("disconnect", { terminateDebuggee: false })
+      true
+    end
+
+    def close_socket
+      @client.hard_close
+      cleanup_captured_files
+    end
+
+    # --- Evaluation ---------------------------------------------------------
+
+    # Evaluate Ruby code in the current (top) frame with stdout capture and
+    # structured error detection.
+    #
+    # Returns { value: String, stdout: String|nil, error: String|nil }.
+    # `value` is the inspect representation of the result; `error` is
+    # "ExceptionClass: message" when the code raised.
+    #
+    # Unlike the console path, no Base64 dance is needed: DAP requests are
+    # JSON, so multi-line and non-ASCII code pass through unmodified.
+    def eval_code(code, timeout: EVAL_TIMEOUT)
+      ensure_stopped!
+
+      # Proactive recovery: a previous timeout may have left $stdout
+      # redirected to the capture StringIO.
+      begin
+        @client.evaluate('$stdout = STDOUT if $stdout != STDOUT; nil', timeout: 3)
+      rescue DebugMcp::Error
+        # Best-effort
+      end
+
+      # Keep catch breakpoints from firing on exceptions raised (and
+      # rescued) inside the evaluated code. With DAP the suspension is a
+      # single replace request — no info-breakpoints text parsing.
+      catch_names = @breakpoints.values.select { |bp| bp.type == :catch }.map(&:spec)
+      @client.set_exception_breakpoints([]) if catch_names.any?
+
+      stdout_redirected = false
+      begin
+        # Unlike console sessions, DAP debuggees don't have StringIO loaded
+        # as a side effect of the debug gem's UI; require it explicitly.
+        # DAP evaluation runs in normal (non-trap) context, so require is safe.
+        @client.evaluate(
+          "begin; require 'stringio'; rescue LoadError; end; " \
+          '$__debug_mcp_cap = StringIO.new; $stdout = $__debug_mcp_cap; nil',
+          timeout: 3,
+        )
+        stdout_redirected = true
+
+        wrapped = "$__debug_mcp_err = nil; begin; #{SourceTagging.wrap(code)}; " \
+                  'rescue => __e; $__debug_mcp_err = "#{__e.class}: #{__e.message}"; nil; end'
+        value = @client.evaluate(wrapped, timeout: timeout)["result"]
+
+        captured = parse_inspected_string(
+          @client.evaluate('$stdout = STDOUT; $__debug_mcp_cap ? $__debug_mcp_cap.string : nil', timeout: 3)["result"],
+        )
+        stdout_redirected = false
+
+        error = parse_inspected_string(@client.evaluate("$__debug_mcp_err", timeout: 3)["result"])
+
+        { value: value, stdout: captured, error: error }
+      ensure
+        if stdout_redirected
+          @client.evaluate('$stdout = STDOUT; nil', timeout: 3) rescue nil
+        end
+        if catch_names.any?
+          @client.set_exception_breakpoints(catch_names) rescue nil
+        end
+      end
+    end
+
+    # Evaluate a raw expression and return its inspect representation.
+    # No stdout capture, no error wrapping — for internal plumbing queries.
+    def eval_expression(expression, timeout: EVAL_TIMEOUT)
+      ensure_stopped!
+      @client.evaluate(expression, timeout: timeout)["result"]
+    end
+
+    # Check breakpoint condition syntax in the target process.
+    # Returns a warning string when the condition does not compile, nil otherwise.
+    def validate_condition_syntax(condition)
+      result = eval_expression(
+        "begin; RubyVM::InstructionSequence.compile(#{condition.inspect}); nil; " \
+        "rescue SyntaxError => __e; __e.message; end",
+        timeout: 5,
+      )
+      message = parse_inspected_string(result)
+      return nil unless message
+
+      "WARNING: Condition may have a syntax error: #{message}\n" \
+      "The breakpoint was set but will never fire if the condition is invalid."
+    rescue DebugMcp::Error
+      nil
+    end
+
+    # --- Breakpoints --------------------------------------------------------
+
+    # Set a line breakpoint. Returns { text: } describing the outcome.
+    def set_line_breakpoint(file, line, condition: nil, one_shot: nil)
+      path = File.expand_path(file)
+      if (dup = @breakpoints.values.find { |b| b.type == :line && b.file == path && b.line == line && b.condition == condition })
+        return { text: "Already set: breakpoint ##{dup.number} exists at this location. No new breakpoint created." }
+      end
+
+      bp = Breakpoint.new(number: next_number, type: :line, file: path, line: line,
+                          condition: condition, one_shot: one_shot ? true : false)
+      @breakpoints[bp.number] = bp
+      results = sync_line_breakpoints(path)
+
+      # The response lists the file's breakpoints in the order sent; ours is last.
+      verified = results.last
+      bp.verified = verified && verified["verified"] != false
+      unless bp.verified
+        @breakpoints.delete(bp.number)
+        sync_line_breakpoints(path)
+        return { text: "Error: Breakpoint could not be verified at #{file}:#{line}. " \
+                       "#{verified && verified['message']}".strip }
+      end
+
+      text = "##{bp.number}  BP - Line  #{path}:#{line}"
+      text += " (condition: #{condition})" if condition
+      text += "\n(one-shot: will be auto-removed after first hit)" if bp.one_shot
+      { text: text }
+    end
+
+    # Set a method breakpoint (e.g. "User#save"). DAP's setFunctionBreakpoints
+    # is a no-op in the debug gem, so this goes through the `,COMMAND`
+    # console passthrough.
+    def set_method_breakpoint(spec, condition: nil)
+      command = "break #{spec}"
+      command += " if: #{condition}" if condition
+      output = @client.run_debug_command(command)
+      first_line = output.lines.first&.strip || ""
+
+      if first_line.empty? || first_line.match?(/unknown|not found|Unknown/i)
+        return { text: "Error: Could not set method breakpoint '#{spec}'. Debugger output:\n#{output}".strip, error: true }
+      end
+      if first_line.include?("duplicated")
+        return { text: "Already set: a breakpoint already exists for #{spec}. No new breakpoint created.\n\n#{first_line}" }
+      end
+
+      bp = Breakpoint.new(number: next_number, type: :method, spec: spec,
+                          condition: condition, one_shot: false, verified: true)
+      @breakpoints[bp.number] = bp
+      { text: "##{bp.number}  BP - Method  #{spec}#{condition ? " (condition: #{condition})" : ""}\n" \
+              "(debugger: #{first_line})" }
+    end
+
+    # Set an exception (catch) breakpoint via the DAP-standard
+    # exceptionOptions. Subclasses are caught too (ancestor matching, same
+    # as the console `catch` command).
+    def set_catch_breakpoint(exception_class)
+      if (dup = @breakpoints.values.find { |b| b.type == :catch && b.spec == exception_class })
+        return { text: "Already set: breakpoint ##{dup.number} catches #{exception_class}." }
+      end
+
+      bp = Breakpoint.new(number: next_number, type: :catch, spec: exception_class, one_shot: false)
+      @breakpoints[bp.number] = bp
+      results = sync_catch_breakpoints
+
+      verified = results.last
+      bp.verified = verified && verified["verified"] != false
+      unless bp.verified
+        @breakpoints.delete(bp.number)
+        sync_catch_breakpoints
+        return { text: "Error: Exception breakpoint for #{exception_class} was not accepted. " \
+                       "#{verified && verified['message']}".strip }
+      end
+
+      { text: "##{bp.number}  BP - Catch  \"#{exception_class}\" (subclasses included)" }
+    end
+
+    # Remove a breakpoint by our registry number. Returns { text: }.
+    def remove_breakpoint(number)
+      bp = @breakpoints.delete(number)
+      return { text: "Error: Breakpoint ##{number} not found.\n#{breakpoints_text}", error: true } unless bp
+
+      case bp.type
+      when :line
+        sync_line_breakpoints(bp.file)
+      when :catch
+        sync_catch_breakpoints
+      when :method
+        delete_method_breakpoint(bp)
+      end
+      { text: "Deleted breakpoint ##{number} (#{describe_breakpoint(bp)})" }
+    end
+
+    # Remove breakpoints matching named criteria (file+line, method spec,
+    # or exception class). Returns { text:, error: }.
+    def remove_breakpoints_by(file: nil, line: nil, method: nil, exception_class: nil)
+      matches = @breakpoints.values.select do |bp|
+        if exception_class
+          bp.type == :catch && bp.spec == exception_class
+        elsif method
+          bp.type == :method && bp.spec == method
+        elsif file && line
+          bp.type == :line && bp.line == line &&
+            (bp.file == File.expand_path(file) || bp.file.end_with?(file))
+        end
+      end
+
+      if matches.empty?
+        return { text: "No matching breakpoint found.\n\nCurrent breakpoints:\n#{breakpoints_text}", error: true }
+      end
+
+      texts = matches.map { |bp| remove_breakpoint(bp.number)[:text] }
+      { text: texts.join("\n") }
+    end
+
+    def remove_all_breakpoints
+      bps = @breakpoints.values
+      @breakpoints.clear
+      bps.select { |b| b.type == :line }.map(&:file).uniq.each { |f| sync_line_breakpoints(f) }
+      sync_catch_breakpoints if bps.any? { |b| b.type == :catch }
+      bps.select { |b| b.type == :method }.each { |b| delete_method_breakpoint(b) }
+      { text: "Deleted all #{bps.size} breakpoint(s)." }
+    end
+
+    def breakpoints_text
+      return "No breakpoints." if @breakpoints.empty?
+
+      @breakpoints.values.map { |bp| "##{bp.number}  #{describe_breakpoint(bp)}" }.join("\n")
+    end
+
+    def breakpoint_count
+      @breakpoints.size
+    end
+
+    # --- Execution control --------------------------------------------------
+
+    def continue_execution(timeout: CONTINUE_TIMEOUT, &interrupt_check)
+      run_and_wait(:continue_execution, timeout: timeout, &interrupt_check)
+    end
+
+    def step_over(timeout: CONTINUE_TIMEOUT)
+      run_and_wait(:step_over, timeout: timeout)
+    end
+
+    def step_in(timeout: CONTINUE_TIMEOUT)
+      run_and_wait(:step_in, timeout: timeout)
+    end
+
+    def step_out(timeout: CONTINUE_TIMEOUT)
+      run_and_wait(:step_out, timeout: timeout)
+    end
+
+    # Bring the session to a stopped state. Waits briefly for an in-flight
+    # stop, then asks the debug gem to pause (server-side SIGURG — works
+    # for local and remote alike). Raises SessionError when the process
+    # cannot be stopped.
+    def ensure_stopped!
+      return false if @client.stopped?
+
+      result = @client.wait_for_stopped(timeout: 0.5)
+      return true if result[:type] == :stopped
+      raise_terminated!(result) if result[:type] == :terminated
+
+      @client.pause
+      result = @client.wait_for_stopped(timeout: 5)
+      case result[:type]
+      when :stopped then true
+      when :terminated then raise_terminated!(result)
+      else
+        raise SessionError, "Process is not paused and could not be paused via DAP. " \
+                            "The process may be blocked in C-level IO. Use 'disconnect' and reconnect."
+      end
+    end
+
+    # --- Rendering ----------------------------------------------------------
+
+    def initial_stop_report
+      return "Connected via DAP. The process is running (not paused)." unless @client.stopped?
+
+      body = @initial_stop || {}
+      stop_report(body, header: "Connected via DAP — process paused.")
+    end
+
+    # Render a stop into agent-facing text: reason, location, source snippet.
+    def stop_report(stopped_body, header: nil)
+      reason = stopped_body["reason"]
+      description = stopped_body["description"] || stopped_body["text"]
+
+      frames = safe_stack_trace(levels: 1)
+      frame = frames.first
+      lines = []
+      lines << header if header
+      lines << "Stop by: #{reason}#{description ? " — #{description}" : ""}" if reason
+
+      if frame
+        path = frame.dig("source", "path")
+        line = frame["line"]
+        lines << "=> #{frame['name']} at #{path}:#{line}"
+        snippet = source_snippet(path, line)
+        lines << "\n#{snippet}" if snippet
+      end
+
+      lines.compact.join("\n")
+    end
+
+    # Handle the outcome of a resume+wait. Returns
+    # { type: :stopped | :terminated | :timeout | :interrupted, text: String }.
+    def handle_stop_outcome(result, exit_header: "Program finished execution.")
+      case result[:type]
+      when :stopped
+        note = consume_one_shot(result[:body])
+        text = stop_report(result[:body])
+        text += "\n\n#{note}" if note
+        { type: :stopped, text: text }
+      when :terminated
+        { type: :terminated, text: build_exit_text(exit_header) }
+      when :interrupted
+        { type: :interrupted, text: "Wait interrupted." }
+      else
+        { type: :timeout, text: nil }
+      end
+    end
+
+    # Full context: location, locals, ivars, call stack, breakpoints.
+    def context_text
+      ensure_stopped!
+      parts = []
+
+      frames = safe_stack_trace(levels: 100)
+      frame = frames.first
+
+      if frame
+        path = frame.dig("source", "path")
+        line = frame["line"]
+        location = "#{frame['name']} at #{path}:#{line}"
+        snippet = source_snippet(path, line)
+        parts << "=== Current Location ===\n#{location}#{snippet ? "\n\n#{snippet}" : ""}"
+      end
+
+      locals, self_ref = local_variables_with_self_ref(frame)
+      parts << "=== Local Variables ===\n#{render_variables(locals)}"
+      parts << "=== Instance Variables ===\n#{render_instance_variables(self_ref)}"
+      parts << "=== Call Stack ===\n#{render_call_stack(frames)}"
+      parts << "=== Breakpoints ===\n#{breakpoints_text}"
+      parts.join("\n\n")
+    end
+
+    def run_debug_command(command, timeout: EVAL_TIMEOUT)
+      ensure_stopped!
+      @client.run_debug_command(command, timeout: timeout)
+    end
+
+    def build_exit_text(header)
+      ExitMessageBuilder.build_exit_message(header, final_program_output, self)
+    end
+
+    private
+
+    def next_number
+      n = @next_bp_number
+      @next_bp_number += 1
+      n
+    end
+
+    def describe_breakpoint(bp)
+      case bp.type
+      when :line
+        desc = "BP - Line  #{bp.file}:#{bp.line}"
+        desc += " (condition: #{bp.condition})" if bp.condition
+        desc += " [one-shot]" if bp.one_shot
+        desc
+      when :method
+        desc = "BP - Method  #{bp.spec}"
+        desc += " (condition: #{bp.condition})" if bp.condition
+        desc
+      when :catch
+        "BP - Catch  \"#{bp.spec}\" (subclasses included)"
+      end
+    end
+
+    # Re-send the complete line breakpoint set for one file (DAP replace
+    # semantics). Returns the server's verified breakpoint list.
+    def sync_line_breakpoints(file)
+      entries = @breakpoints.values.select { |b| b.type == :line && b.file == file }
+      @client.set_line_breakpoints(
+        file,
+        entries.map { |b| { line: b.line, condition: b.condition }.compact },
+      )
+    end
+
+    def sync_catch_breakpoints
+      names = @breakpoints.values.select { |b| b.type == :catch }.map(&:spec)
+      @client.set_exception_breakpoints(names)
+    end
+
+    # Method breakpoints live in the debug gem's own numbering (registered
+    # via the `,break` passthrough) and those numbers shift as breakpoints
+    # come and go, so the current number is looked up at deletion time.
+    def delete_method_breakpoint(bp)
+      output = @client.run_debug_command("info breakpoints")
+      output.each_line do |line|
+        next unless line.include?("BP - Method") && line.include?(bp.spec)
+        next unless (m = line.match(/#(\d+)/))
+
+        @client.run_debug_command("delete #{m[1]}")
+        return true
+      end
+      false
+    rescue DebugMcp::Error
+      false
+    end
+
+    def run_and_wait(control, timeout:, &interrupt_check)
+      ensure_stopped!
+      @client.public_send(control)
+      result = @client.wait_for_stopped(timeout: timeout, &interrupt_check)
+      result
+    end
+
+    # Auto-remove a one-shot line breakpoint when the stop location matches.
+    # Returns a note string, or nil.
+    def consume_one_shot(stopped_body)
+      return nil unless stopped_body["reason"] == "breakpoint"
+
+      one_shots = @breakpoints.values.select { |b| b.type == :line && b.one_shot }
+      return nil if one_shots.empty?
+
+      frame = safe_stack_trace(levels: 1).first
+      return nil unless frame
+
+      path = frame.dig("source", "path")
+      line = frame["line"]
+      hit = one_shots.find { |b| b.file == path && b.line == line }
+      return nil unless hit
+
+      @breakpoints.delete(hit.number)
+      sync_line_breakpoints(hit.file)
+      "(one-shot breakpoint ##{hit.number} was hit and removed)"
+    end
+
+    def detect_pid(socket_path)
+      @pid = nil
+      if socket_path && (m = File.basename(socket_path).match(/\Ardbg-(\d+)/))
+        @pid = m[1].to_i
+        return
+      end
+      return unless @client.stopped?
+
+      result = @client.evaluate("Process.pid", timeout: 5)["result"]
+      @pid = result.to_i if result&.match?(/\A\d+\z/)
+    rescue DebugMcp::Error
+      @pid = nil
+    end
+
+    def safe_stack_trace(levels:)
+      @client.stack_trace(levels: levels)
+    rescue DebugMcp::Error
+      []
+    end
+
+    def local_variables_with_self_ref(frame)
+      return [[], nil] unless frame
+
+      scopes = @client.scopes(frame["id"])
+      local_scope = scopes.find { |s| s["name"].to_s.match?(/local/i) } || scopes.first
+      return [[], nil] unless local_scope
+
+      vars = @client.variables(local_scope["variablesReference"])
+      self_var = vars.find { |v| v["name"] == "%self" }
+      [vars, self_var && self_var["variablesReference"]]
+    rescue DebugMcp::Error
+      [[], nil]
+    end
+
+    def render_variables(vars)
+      visible = vars.reject { |v| v["name"].to_s.start_with?("%") }
+      return "(no local variables)" if visible.empty?
+
+      visible.map { |v| "#{v['name']} = #{v['value']}#{v['type'] ? " (#{v['type']})" : ""}" }.join("\n")
+    end
+
+    def render_instance_variables(self_ref)
+      return "(not available)" unless self_ref && self_ref != 0
+
+      vars = @client.variables(self_ref)
+      ivars = vars.select { |v| v["name"].to_s.start_with?("@") }
+      return "(no instance variables)" if ivars.empty?
+
+      ivars.map { |v| "#{v['name']} = #{v['value']}#{v['type'] ? " (#{v['type']})" : ""}" }.join("\n")
+    rescue DebugMcp::Error
+      "(not available)"
+    end
+
+    # Render the call stack, collapsing runs of framework/gem frames.
+    def render_call_stack(frames)
+      return "(no frames)" if frames.empty?
+
+      lines = []
+      collapsed = 0
+      frames.each_with_index do |frame, i|
+        path = frame.dig("source", "path") || frame["name"]
+        line_no = frame["line"]
+        framework = path.to_s.match?(FRAMEWORK_PATH_PATTERN)
+
+        if framework
+          collapsed += 1
+        else
+          lines << "  ... #{collapsed} framework frame(s) ..." if collapsed > 0
+          collapsed = 0
+          lines << "##{i}  #{frame['name']} at #{path}:#{line_no}"
+        end
+      end
+      lines << "  ... #{collapsed} framework frame(s) ..." if collapsed > 0
+      lines.join("\n")
+    end
+
+    def source_snippet(path, line, context: 5)
+      return nil unless path && line && File.readable?(path)
+
+      lines = File.readlines(path)
+      return nil if lines.empty? || line > lines.size
+
+      from = [line - context, 1].max
+      to = [line + context, lines.size].min
+      width = to.to_s.size
+      (from..to).map { |n|
+        marker = n == line ? "=>" : "  "
+        "#{marker} #{n.to_s.rjust(width)}| #{lines[n - 1].chomp}"
+      }.join("\n")
+    end
+
+    def raise_terminated!(result)
+      raise SessionError.new(
+        "Debug session ended. The target process has finished execution.",
+        final_output: final_program_output,
+      )
+    end
+
+    def final_program_output
+      out = @client.take_output
+      out.empty? ? nil : out
+    end
+
+    # Parse the inspect representation of a String (or nil) returned by a
+    # DAP evaluate — the value is our own controlled query result, not
+    # arbitrary debugger UI text.
+    def parse_inspected_string(result)
+      return nil if result.nil?
+
+      cleaned = result.strip
+      return nil if cleaned == "nil" || cleaned.empty? || cleaned == '""'
+
+      if cleaned.start_with?('"') && cleaned.end_with?('"')
+        cleaned = unescape_ruby_string(cleaned[1..-2])
+      end
+      cleaned.empty? ? nil : cleaned
+    end
+
+    def unescape_ruby_string(str)
+      str.gsub(/\\([nrte\\"'#])/) do
+        case ::Regexp.last_match(1)
+        when "n" then "\n"
+        when "r" then "\r"
+        when "t" then "\t"
+        when "e" then "\e"
+        else ::Regexp.last_match(1)
+        end
+      end
+    end
+
+    def read_captured_file(path)
+      return nil unless path && File.exist?(path)
+
+      content = File.read(path, encoding: "UTF-8")
+      content = content.scrub unless content.valid_encoding?
+      content.empty? ? nil : content.strip
+    rescue StandardError
+      nil
+    end
+
+    def cleanup_captured_files
+      [@stderr_file, @stdout_file].each do |path|
+        File.delete(path) if path && File.exist?(path)
+      rescue StandardError
+        # ignore
+      end
+      @stderr_file = nil
+      @stdout_file = nil
+    end
+  end
+end

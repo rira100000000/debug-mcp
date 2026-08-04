@@ -312,6 +312,7 @@ RSpec.describe DebugMcp::SessionManager do
       allow(socket).to receive(:flush)
 
       client = instance_double(DebugMcp::DebugClient,
+        dap?: false,
         wait_thread: nil,
         pid: "999",
         connected?: true,

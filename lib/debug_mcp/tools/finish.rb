@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -32,6 +33,21 @@ module DebugMcp
       class << self
         def call(session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
+
+          if DapToolSupport.dap_session?(client)
+            result = client.step_out
+            if result[:type] == :stopped
+              handled = client.handle_stop_outcome(result, exit_header: "Program exited during finish.")
+              text = "Method/block returned (stopped at caller's frame). " \
+                     "The line shown with => has already been executed.\n\n#{handled[:text]}"
+              return MCP::Tool::Response.new([{ type: "text", text: text }])
+            end
+            return DapToolSupport.stop_response(
+              client, result,
+              exit_header: "Program exited during finish.",
+              running_message: DapToolSupport::RUNNING_AFTER_STEP,
+            )
+          end
 
           output = client.send_command("finish", timeout: DebugClient::CONTINUE_TIMEOUT)
 

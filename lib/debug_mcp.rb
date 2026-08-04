@@ -3,6 +3,7 @@
 require_relative "debug_mcp/version"
 require_relative "debug_mcp/debug_client"
 require_relative "debug_mcp/dap_client"
+require_relative "debug_mcp/dap_session"
 require_relative "debug_mcp/session_manager"
 require_relative "debug_mcp/exit_message_builder"
 require_relative "debug_mcp/stop_event_annotator"

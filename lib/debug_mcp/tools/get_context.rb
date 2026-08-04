@@ -2,6 +2,7 @@
 
 require "mcp"
 require_relative "../pending_http_helper"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -43,6 +44,15 @@ module DebugMcp
       class << self
         def call(session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
+
+          if DapToolSupport.dap_session?(client)
+            begin
+              return MCP::Tool::Response.new([{ type: "text", text: client.context_text }])
+            rescue DebugMcp::Error => e
+              return MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+            end
+          end
+
           client.auto_repause!
 
           parts = []

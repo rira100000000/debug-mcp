@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "mcp"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -33,6 +34,10 @@ module DebugMcp
       class << self
         def call(session_id: nil, server_context:)
           client = server_context[:session_manager].client(session_id)
+
+          if DapToolSupport.dap_session?(client)
+            return call_dap(client, server_context)
+          end
 
           # Check breakpoint existence before continuing (for timeout message)
           has_breakpoints = check_breakpoints(client)
@@ -110,6 +115,42 @@ module DebugMcp
         end
 
         private
+
+        def call_dap(client, server_context)
+          has_breakpoints = client.breakpoint_count > 0
+
+          result = client.continue_execution
+          handled = client.handle_stop_outcome(result, exit_header: "Program finished execution.")
+
+          text = case handled[:type]
+          when :stopped
+            "Execution resumed.\n\n#{handled[:text]}"
+          when :terminated
+            handled[:text]
+          else # :timeout
+            base = if has_breakpoints
+              ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
+              "No breakpoint was hit within the timeout period.\n\n" \
+              "Next steps:\n" \
+              "1. set_breakpoint on a specific code path\n" \
+              "2. disconnect to detach"
+            else
+              ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
+              "Process resumed successfully (no breakpoints set).\n\n" \
+              "Next steps:\n" \
+              "1. set_breakpoint to add breakpoints\n" \
+              "2. any investigation tool will pause the process again"
+            end
+            timeout_sec = server_context[:session_manager]&.timeout
+            if timeout_sec
+              base += "\n\nNote: The debug session will remain active for " \
+                      "#{timeout_sec / 60} minutes of inactivity. Any tool call resets the timer."
+            end
+            base
+          end
+
+          MCP::Tool::Response.new([{ type: "text", text: text }])
+        end
 
         # Join the pending HTTP thread and append the response to the text.
         def append_http_response(text, pending)

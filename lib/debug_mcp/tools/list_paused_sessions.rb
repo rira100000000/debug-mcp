@@ -72,6 +72,13 @@ module DebugMcp
         # Query the current stop location from the debug session.
         # Returns "file.rb:10 in ClassName#method" or nil.
         def query_stop_location(client)
+          if client.respond_to?(:dap?) && client.dap?
+            frame = client.client.stack_trace(levels: 1).first
+            return nil unless frame
+
+            return "#{frame.dig('source', 'path')}:#{frame['line']} in #{frame['name']}"
+          end
+
           output = client.send_command("frame")
           if (match = output.match(/#\d+\s+(.+?)\s+at\s+(.+:\d+)/))
             "#{match[2]} in #{match[1].strip}"
@@ -83,6 +90,11 @@ module DebugMcp
         # Query the number of breakpoints set.
         # Returns a string like "3 set" or nil.
         def query_breakpoint_count(client)
+          if client.respond_to?(:dap?) && client.dap?
+            count = client.breakpoint_count
+            return count > 0 ? "#{count} set" : nil
+          end
+
           output = client.send_command("info breakpoints")
           cleaned = output.strip
           return nil if cleaned.empty? || cleaned.include?("No breakpoints")

@@ -2,6 +2,7 @@
 
 require "mcp"
 require "tempfile"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -48,13 +49,26 @@ module DebugMcp
                          "Useful for re-running the same script after a crash with identical breakpoints. " \
                          "Default: false (starts fresh without inheriting previous breakpoints).",
           },
+          protocol: {
+            type: "string",
+            enum: %w[console dap],
+            description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
+                         "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
+                         "Protocol: structured data and exception breakpoints for arbitrary classes. " \
+                         "Some tools are not yet available on DAP sessions.",
+          },
         },
         required: ["file"],
       )
 
       class << self
-        def call(file:, args: [], port: nil, breakpoints: nil, restore_breakpoints: nil, server_context:)
+        def call(file:, args: [], port: nil, breakpoints: nil, restore_breakpoints: nil,
+                 protocol: nil, server_context:)
           manager = server_context[:session_manager]
+
+          if protocol.to_s == "dap"
+            return call_dap(manager, file: file, args: args, port: port, breakpoints: breakpoints)
+          end
 
           # Clean up dead sessions from previous runs
           cleaned = manager.cleanup_dead_sessions
@@ -242,6 +256,140 @@ module DebugMcp
         end
 
         private
+
+        # How long to wait for the first stop when initial breakpoints were
+        # given (mirrors the console path's continue timeout).
+        DAP_CONTINUE_TIMEOUT = 30
+        # Without breakpoints, wait briefly: quick scripts finish (exit
+        # report), scripts with a `debugger` statement stop, everything else
+        # reports as running.
+        DAP_NO_BP_WAIT = 3
+
+        # DAP path: rdbg --open serves DAP on the same socket, so the spawn
+        # is identical — only the connection speaks DAP. --nonstop is never
+        # used: the debuggee always suspends at load, initial breakpoints are
+        # set from the registry, then execution continues.
+        def call_dap(manager, file:, args: [], port: nil, breakpoints: nil)
+          cleaned = manager.cleanup_dead_sessions
+
+          unless File.exist?(file)
+            return MCP::Tool::Response.new([{ type: "text", text: "Error: File not found: #{file}" }])
+          end
+          unless system("which rdbg > /dev/null 2>&1")
+            return MCP::Tool::Response.new([{ type: "text", text:
+              "Error: 'rdbg' command not found. Install the debug gem: gem install debug" }])
+          end
+
+          debug_port = port || find_available_port
+          cmd = ["rdbg", "--open", "--port=#{debug_port}", "--", file, *args]
+
+          stdout_tmpfile = Tempfile.create(["debug-mcp-stdout-", ".log"])
+          stdout_path = stdout_tmpfile.path
+          stdout_tmpfile.close
+          stderr_tmpfile = Tempfile.create(["debug-mcp-stderr-", ".log"])
+          stderr_path = stderr_tmpfile.path
+          stderr_tmpfile.close
+
+          pid = spawn(*cmd, out: stdout_path, err: stderr_path)
+          wait_thread = Process.detach(pid)
+
+          result = nil
+          10.times do
+            sleep 0.5
+
+            unless process_alive?(pid)
+              return MCP::Tool::Response.new([{ type: "text", text:
+                "Error: Script exited immediately (PID: #{pid}). " \
+                "Check the script for syntax errors or missing dependencies." }])
+            end
+
+            begin
+              # remote: false — the spawned process is local, so the debug
+              # gem may resolve breakpoint source paths on this file system.
+              result = manager.connect(host: "localhost", port: debug_port, protocol: :dap, remote: false)
+              break
+            rescue DebugMcp::Error
+              next
+            end
+          end
+
+          unless result
+            Process.kill("TERM", pid) rescue nil
+            stdout_output = File.read(stdout_path, encoding: "UTF-8").strip rescue nil
+            stderr_output = File.read(stderr_path, encoding: "UTF-8").strip rescue nil
+            File.delete(stdout_path) rescue nil
+            File.delete(stderr_path) rescue nil
+            msg = "Error: Script started (PID: #{pid}) but could not connect to debug session " \
+                  "on port #{debug_port} within 5 seconds. The script may have exited early."
+            msg += "\n\nProgram output (stdout):\n#{stdout_output}" if stdout_output && !stdout_output.empty?
+            msg += "\n\nProcess stderr:\n#{stderr_output}" if stderr_output && !stderr_output.empty?
+            return MCP::Tool::Response.new([{ type: "text", text: msg }])
+          end
+
+          session = manager.client(result[:session_id])
+          session.stdout_file = stdout_path
+          session.stderr_file = stderr_path
+          session.wait_thread = wait_thread
+          session.script_file = file
+          session.script_args = args
+
+          bp_results = (breakpoints || []).map { |spec| set_dap_breakpoint(session, spec) }
+
+          # Move past the stop-at-load: with breakpoints, wait for a real
+          # stop; without, give quick scripts a moment to finish or hit a
+          # `debugger` statement.
+          wait = breakpoints&.any? ? DAP_CONTINUE_TIMEOUT : DAP_NO_BP_WAIT
+          outcome = session.continue_execution(timeout: wait)
+          handled = session.handle_stop_outcome(outcome,
+            exit_header: "Program finished before hitting any breakpoint.")
+
+          text = ""
+          if cleaned.any?
+            text += "Cleaned up #{cleaned.size} previous session(s): " \
+                    "#{cleaned.map { |c| c[:session_id] }.join(", ")}\n\n"
+          end
+          text += "Script started (PID: #{pid}, protocol: DAP) and connected via port #{debug_port}.\n" \
+                  "Session ID: #{result[:session_id]}"
+
+          if bp_results.any?
+            text += "\n\nSet #{bp_results.size} initial breakpoint(s):"
+            bp_results.each { |r| text += "\n  #{r[:spec]} -> #{r[:text].lines.first&.strip}" }
+          end
+
+          text += "\n\n"
+          text += if handled[:type] == :timeout
+            "The script is running (no stop within #{wait}s). " \
+            "Set breakpoints and use investigation tools — they will pause the process."
+          else
+            handled[:text]
+          end
+
+          MCP::Tool::Response.new([{ type: "text", text: text }])
+        rescue Errno::ENOENT => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: Command not found: #{e.message}" }])
+        rescue DebugMcp::Error => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+        end
+
+        # Interpret a run_script breakpoint spec string for a DAP session:
+        # "file.rb:10", "Class#method" / "Class.method", or "catch ExcClass".
+        def set_dap_breakpoint(session, spec)
+          result = if spec.start_with?("catch ")
+            session.set_catch_breakpoint(spec.delete_prefix("catch ").strip)
+          elsif (m = spec.match(/\A(.+):(\d+)\z/))
+            session.set_line_breakpoint(m[1], m[2].to_i)
+          else
+            r = session.set_method_breakpoint(spec)
+            if r[:error]
+              r[:text] += "\n(method breakpoints need the class to be defined; " \
+                          "set it with set_breakpoint after the class is loaded)"
+            end
+            r
+          end
+          { spec: spec, text: result[:text] }
+        rescue DebugMcp::Error => e
+          { spec: spec, text: "Error: #{e.message}" }
+        end
 
         # Patterns indicating the debugger stopped at internal Ruby/gem code
         # rather than user code. This can happen due to SIGURG or other signals.

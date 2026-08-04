@@ -4,6 +4,7 @@ require "mcp"
 require "base64"
 require_relative "../code_safety_analyzer"
 require_relative "../pending_http_helper"
+require_relative "dap_tool_support"
 
 module DebugMcp
   module Tools
@@ -46,7 +47,6 @@ module DebugMcp
         def call(code:, session_id: nil, acknowledge_mutations: nil, server_context:)
           manager = server_context[:session_manager]
           client = manager.client(session_id)
-          client.auto_repause!
 
           # Acknowledge mutation warnings for this session if requested
           if acknowledge_mutations
@@ -58,6 +58,12 @@ module DebugMcp
           acknowledged = manager.acknowledged_warnings(session_id)
           safety_warnings = CodeSafetyAnalyzer.filter_acknowledged(safety_warnings, acknowledged)
           warning_text = CodeSafetyAnalyzer.format_warnings(safety_warnings)
+
+          if DapToolSupport.dap_session?(client)
+            return call_dap(client, code, warning_text: warning_text)
+          end
+
+          client.auto_repause!
 
           # In trap context (e.g., after SIGURG-based repause), `require` and
           # Mutex operations hang. Use a simplified evaluation path that avoids
@@ -167,6 +173,34 @@ module DebugMcp
         end
 
         private
+
+        # DAP path: DapSession#eval_code handles stdout capture, error
+        # detection, and catch-breakpoint suspension without any of the
+        # console protocol's Base64/text-parsing machinery.
+        def call_dap(client, code, warning_text: nil)
+          result = client.eval_code(code)
+
+          if result[:error]
+            text = "Error: #{result[:error]}"
+            text += "\n\nCaptured stdout:\n#{result[:stdout]}" if result[:stdout]
+          else
+            value = result[:value].to_s
+            text = if result[:stdout] && result[:stdout].strip != value.strip
+              "Return value:\n#{value}\n\nCaptured stdout:\n#{result[:stdout]}"
+            else
+              value
+            end
+          end
+
+          text = prepend_warning(text, warning_text)
+          MCP::Tool::Response.new([{ type: "text", text: text }])
+        rescue DebugMcp::TimeoutError => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}\n\n" \
+            "The code may be taking too long to execute. Consider breaking " \
+            "the expression into smaller parts." }])
+        rescue DebugMcp::Error => e
+          MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
+        end
 
         # Simplified evaluation path for trap context (after SIGURG-based repause).
         # Avoids `require`, Mutex, and stdout redirect — all of which hang in trap context.
