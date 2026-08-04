@@ -63,8 +63,10 @@ RSpec.describe "MCP tools over DAP (integration)" do
     FileUtils.remove_entry(@dir) if @dir && Dir.exist?(@dir)
   end
 
+  # No protocol: param — DAP is the default; these tests double as the
+  # default-protocol verification.
   def run_script(**params)
-    DebugMcp::Tools::RunScript.call(file: script, protocol: "dap", server_context: server_context, **params)
+    DebugMcp::Tools::RunScript.call(file: script, server_context: server_context, **params)
   end
 
   it "runs the full debug loop: breakpoint, evaluate, context, step, catch, exit" do
@@ -192,7 +194,7 @@ RSpec.describe "MCP tools over DAP (integration)" do
     raise "debuggee did not listen" unless connected
 
     text = response_text(DebugMcp::Tools::Connect.call(
-      port: port, remote: true, protocol: "dap", server_context: server_context,
+      port: port, remote: true, server_context: server_context,
     ))
     expect(text).to include("Connected to debug session (protocol: DAP)")
 

@@ -51,10 +51,11 @@ module DebugMcp
           },
           protocol: {
             type: "string",
-            enum: %w[console dap],
-            description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
-                         "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
-                         "Protocol: structured data and exception breakpoints for arbitrary classes.",
+            enum: %w[dap console],
+            description: "Wire protocol for the debug gem connection. 'dap' (default) uses the " \
+                         "Debug Adapter Protocol: structured data and exception breakpoints for " \
+                         "arbitrary classes. 'console' is the legacy text protocol (deprecated; " \
+                         "will be removed after the DAP verification period).",
           },
         },
         required: ["file"],
@@ -65,7 +66,8 @@ module DebugMcp
                  protocol: nil, server_context:)
           manager = server_context[:session_manager]
 
-          if protocol.to_s == "dap"
+          # DAP is the default; 'console' selects the legacy text protocol.
+          unless protocol.to_s == "console"
             return call_dap(manager, file: file, args: args, port: port, breakpoints: breakpoints,
                             restore_breakpoints: restore_breakpoints)
           end

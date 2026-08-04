@@ -79,15 +79,15 @@ module DebugMcp
       @mutex.synchronize do
         if path
           @socket = Socket.unix(path)
-          localfs = true if localfs.nil?
         elsif port
           @socket = Socket.tcp(host || "localhost", port.to_i)
-          # TCP usually means Docker or another host, where debuggee paths
-          # don't map onto the local file system.
-          localfs = false if localfs.nil?
         else
           raise ArgumentError, "path: or port: is required"
         end
+        # Local processes are the common case even over TCP (run_script uses
+        # TCP for its own spawns); Docker/remote callers pass localfs: false.
+        # Without localfs the debug gem cannot resolve breakpoint source paths.
+        localfs = true if localfs.nil?
 
         @capabilities = send_request("initialize", {
           clientID: "debug-mcp",

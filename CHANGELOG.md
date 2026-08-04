@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- **DAP is now the default protocol** — `connect` and `run_script` speak the Debug
+  Adapter Protocol unless `protocol: "console"` is passed. The console text protocol
+  is deprecated and will be removed after the DAP verification period.
+- **`remote: true` is now required for Docker targets over TCP** (previously TCP
+  implied remote). The default assumes a local process so that breakpoint source
+  paths resolve; containers need the explicit flag for both TCP and Unix-socket
+  connections. Without it, breakpoints fail to verify with a clear message.
+
 ### Features
 
 - **Trap-context auto-escape for `trigger_request` on DAP sessions** — attaching to a

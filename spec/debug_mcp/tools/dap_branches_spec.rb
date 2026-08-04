@@ -198,6 +198,23 @@ RSpec.describe "DAP tool branches" do
     end
   end
 
+  describe "default protocol" do
+    it "connect uses DAP when protocol is omitted" do
+      response = DebugMcp::Tools::Connect.call(path: "/tmp/x.sock", server_context: server_context)
+
+      expect(manager).to have_received(:connect).with(hash_including(protocol: :dap))
+      expect(response_text(response)).to include("protocol: DAP")
+    end
+
+    it "connect uses the legacy console protocol only when asked" do
+      allow(manager).to receive(:client).and_raise(DebugMcp::SessionError, "none")
+
+      DebugMcp::Tools::Connect.call(path: "/tmp/x.sock", protocol: "console", server_context: server_context)
+
+      expect(manager).to have_received(:connect).with(hash_excluding(protocol: :dap))
+    end
+  end
+
   describe DebugMcp::Tools::Disconnect do
     it "disconnects and reports the debug gem's cleanup" do
       response = described_class.call(server_context: server_context)

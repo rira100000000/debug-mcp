@@ -12,7 +12,7 @@ RSpec.describe DebugMcp::Tools::Connect do
     end
 
     it "connects and returns session info" do
-      response = described_class.call(server_context: server_context)
+      response = described_class.call(protocol: "console", server_context: server_context)
       text = response_text(response)
       expect(text).to include("Connected to debug session")
       expect(text).to include("Session ID:")
@@ -21,12 +21,12 @@ RSpec.describe DebugMcp::Tools::Connect do
 
     it "clears breakpoint specs by default" do
       expect(manager).to receive(:clear_breakpoint_specs)
-      described_class.call(server_context: server_context)
+      described_class.call(protocol: "console", server_context: server_context)
     end
 
     it "does not clear breakpoint specs when restore_breakpoints is true" do
       expect(manager).not_to receive(:clear_breakpoint_specs)
-      described_class.call(restore_breakpoints: true, server_context: server_context)
+      described_class.call(protocol: "console", restore_breakpoints: true, server_context: server_context)
     end
 
     it "passes connection parameters" do
@@ -40,7 +40,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         { success: true, pid: "111", output: "ok", session_id: "my_session" }
       end
 
-      described_class.call(
+      described_class.call(protocol: "console", 
         path: "/tmp/sock",
         session_id: "my_session",
         server_context: server_context,
@@ -53,7 +53,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         { success: true, pid: "12345", output: "ok", session_id: "session_12345" }
       end
 
-      described_class.call(
+      described_class.call(protocol: "console", 
         path: "/tmp/rdbg.sock",
         remote: true,
         server_context: server_context,
@@ -66,7 +66,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         { success: true, pid: "12345", output: "ok", session_id: "session_12345" }
       end
 
-      described_class.call(
+      described_class.call(protocol: "console", 
         path: "/tmp/rdbg.sock",
         server_context: server_context,
       )
@@ -88,7 +88,7 @@ RSpec.describe DebugMcp::Tools::Connect do
       end
       allow(manager).to receive(:client).and_return(client)
 
-      described_class.call(path: "/tmp/rdbg-1000/rdbg-99999", server_context: server_context)
+      described_class.call(protocol: "console", path: "/tmp/rdbg-1000/rdbg-99999", server_context: server_context)
 
       expect(received_pid).to eq(99999)
     end
@@ -101,7 +101,7 @@ RSpec.describe DebugMcp::Tools::Connect do
       end
       allow(manager).to receive(:client).and_return(client)
 
-      described_class.call(port: 12345, server_context: server_context)
+      described_class.call(protocol: "console", port: 12345, server_context: server_context)
 
       expect(received_pid).to be_nil
     end
@@ -111,7 +111,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         { spec: "break file.rb:10", output: "#1 BP - Line file.rb:10" },
       ])
 
-      response = described_class.call(server_context: server_context)
+      response = described_class.call(protocol: "console", server_context: server_context)
       text = response_text(response)
       expect(text).to include("Restored 1 breakpoint(s)")
       expect(text).to include("break file.rb:10")
@@ -122,7 +122,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         { spec: "break missing.rb:10", error: "File not found" },
       ])
 
-      response = described_class.call(server_context: server_context)
+      response = described_class.call(protocol: "console", server_context: server_context)
       text = response_text(response)
       expect(text).to include("Error: File not found")
     end
@@ -132,13 +132,13 @@ RSpec.describe DebugMcp::Tools::Connect do
         DebugMcp::ConnectionError, "Connection refused"
       )
 
-      response = described_class.call(server_context: server_context)
+      response = described_class.call(protocol: "console", server_context: server_context)
       text = response_text(response)
       expect(text).to include("Error: Connection refused")
     end
 
     it "includes stdout/stderr capture note" do
-      response = described_class.call(server_context: server_context)
+      response = described_class.call(protocol: "console", server_context: server_context)
       text = response_text(response)
       expect(text).to include("stdout/stderr are not captured")
     end
@@ -184,7 +184,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(File).to receive(:exist?).with("/proc/54321/net/tcp6").and_return(false)
         allow(File).to receive(:readlines).with("/proc/54321/net/tcp").and_return(tcp_content.lines)
 
-        described_class.call(path: "/tmp/rdbg-1000/rdbg-54321", server_context: server_context)
+        described_class.call(protocol: "console", path: "/tmp/rdbg-1000/rdbg-54321", server_context: server_context)
 
         expect(received_timeout).to eq(5)
         expect(received_block).to be true
@@ -207,7 +207,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         end
         allow(manager).to receive(:client).and_return(client)
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(received_timeout).to be_nil
       end
@@ -221,7 +221,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         end
         allow(manager).to receive(:client).and_return(client)
 
-        described_class.call(port: 12345, server_context: server_context)
+        described_class.call(protocol: "console", port: 12345, server_context: server_context)
 
         expect(received_timeout).to be_nil
       end
@@ -254,7 +254,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         end
         allow(manager).to receive(:client).and_return(client)
 
-        response = described_class.call(path: "/tmp/rdbg-1000/rdbg-54321", server_context: server_context)
+        response = described_class.call(protocol: "console", path: "/tmp/rdbg-1000/rdbg-54321", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Woke IO-blocked process via HTTP (port 3000)")
@@ -262,7 +262,7 @@ RSpec.describe DebugMcp::Tools::Connect do
 
       it "does not show woke status when callback was not triggered" do
         # No listen ports pre-connect → block not triggered
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).not_to include("Woke IO-blocked")
@@ -274,7 +274,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:in_trap_context?).and_return(true)
         allow(client).to receive(:escape_trap_context!).and_return("[1, 5] in some_file.rb")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(client).to have_received(:in_trap_context?)
@@ -287,7 +287,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:in_trap_context?).and_return(true)
         allow(client).to receive(:escape_trap_context!).and_return(nil)
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("WARNING: Running in signal trap context")
@@ -300,7 +300,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:in_trap_context?).and_return(true)
         allow(client).to receive(:escape_trap_context!).and_return(nil)
 
-        response = described_class.call(auto_escape: false, server_context: server_context)
+        response = described_class.call(protocol: "console", auto_escape: false, server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("WARNING: Running in signal trap context")
@@ -327,7 +327,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         TCP
         allow(File).to receive(:readlines).with("/proc/12345/net/tcp").and_return(tcp_content.lines)
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         # escape_trap_context! (which sends `next`) should NOT be called
         # when ports are available — it causes protocol desync on IO-blocked processes
@@ -398,7 +398,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("delete 1")
           .and_return("")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Auto-escaped signal trap context")
@@ -443,7 +443,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("delete 1")
           .and_return("")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Auto-escaped signal trap context")
@@ -472,7 +472,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:continue_and_wait).and_return({ type: :breakpoint, output: "Stop by #1" })
         allow(client).to receive(:send_command).with("delete 1").and_return("")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Auto-escaped signal trap context")
@@ -502,7 +502,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/ActionController::Metal\.instance_method.*dispatch.*source_location/)
           .and_return("=> nil")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("WARNING: Running in signal trap context")
@@ -513,7 +513,7 @@ RSpec.describe DebugMcp::Tools::Connect do
       it "does not attempt escape" do
         allow(client).to receive(:in_trap_context?).and_return(false)
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(client).not_to have_received(:escape_trap_context!)
@@ -529,7 +529,7 @@ RSpec.describe DebugMcp::Tools::Connect do
       end
 
       it "shows Rails tools with what each provides" do
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Rails tools")
@@ -552,7 +552,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p Rails.env")
           .and_return('=> "development"')
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("=== Rails: MyApp (development) ===")
@@ -569,7 +569,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/routes\.select.*first/)
           .and_return('=> "GET     /users users#index\nPOST    /users users#create"')
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Routes: 15 defined")
@@ -581,7 +581,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/Dir\.glob.*models/)
           .and_return('=> "user, post, comment"')
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Models: user, post, comment")
@@ -594,7 +594,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           session_id: "session_12345",
         })
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("To debug your application code")
@@ -612,7 +612,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           session_id: "session_12345",
         })
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).not_to include("To debug your application code")
@@ -662,7 +662,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:continue_and_wait).and_return({ type: :breakpoint, output: "Stop by #1" })
         allow(client).to receive(:send_command).with("delete 1").and_return("")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("You are now in application code context")
@@ -674,7 +674,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p defined?(Rails)")
           .and_return("=> nil")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).not_to include("Rails tools")
@@ -702,7 +702,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(File).to receive(:exist?).with("/proc/12345/net/tcp6").and_return(false)
         allow(File).to receive(:readlines).with("/proc/12345/net/tcp").and_return(tcp_content.lines)
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Listening on:")
@@ -729,7 +729,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(File).to receive(:exist?).with("/proc/12345/net/tcp6").and_return(false)
         allow(File).to receive(:readlines).with("/proc/12345/net/tcp").and_return(tcp_content.lines)
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("http://127.0.0.1:3000")
@@ -740,7 +740,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(Dir).to receive(:exist?).and_call_original
         allow(Dir).to receive(:exist?).with("/proc/12345/fd").and_return(false)
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).not_to include("Listening on:")
@@ -775,7 +775,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/ActionController::Metal\.instance_method.*dispatch.*source_location/)
           .and_return('=> ["/gems/actionpack/lib/action_controller/metal.rb", 210]')
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).to have_received(:listen_ports=).with([3000])
         expect(client).to have_received(:escape_target=).with(
@@ -818,7 +818,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/ActionController::Metal\.instance_method.*dispatch.*source_location/)
           .and_return('=> ["/gems/actionpack/lib/action_controller/metal.rb", 210]')
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).to have_received(:escape_target=).with(
           { file: "/gems/actionpack/lib/action_controller/metal.rb", line: 211, path: "/users" }
@@ -830,7 +830,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p defined?(Rails)")
           .and_return("=> nil")
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).to have_received(:listen_ports=).with([])
         expect(client).not_to have_received(:escape_target=)
@@ -842,7 +842,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p defined?(Rails)")
           .and_return('=> "constant"')
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).to have_received(:listen_ports=).with([])
         expect(client).not_to have_received(:escape_target=)
@@ -855,7 +855,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/\$_debug_mcp_orig_int/)
           .and_return('=> :ok')
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).to have_received(:send_command).with(/\$_debug_mcp_orig_int/)
       end
@@ -865,7 +865,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(/\$_debug_mcp_orig_int/)
           .and_raise(DebugMcp::ConnectionError, "lost connection")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Connected to debug session")
@@ -886,7 +886,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("delete 1", timeout: 2)
           .and_return("")
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).to have_received(:send_command).with("info breakpoints", timeout: 3)
         expect(client).to have_received(:send_command).with("delete 0", timeout: 2)
@@ -894,7 +894,7 @@ RSpec.describe DebugMcp::Tools::Connect do
       end
 
       it "does not clear breakpoints when restore_breakpoints is true" do
-        described_class.call(restore_breakpoints: true, server_context: server_context)
+        described_class.call(protocol: "console", restore_breakpoints: true, server_context: server_context)
 
         expect(client).not_to have_received(:send_command).with("info breakpoints", timeout: 3)
       end
@@ -904,7 +904,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("info breakpoints", timeout: 3)
           .and_return("")
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(client).not_to have_received(:send_command).with(/\Adelete \d/, timeout: 2)
       end
@@ -914,7 +914,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("info breakpoints", timeout: 3)
           .and_raise(DebugMcp::ConnectionError, "lost connection")
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Connected to debug session")
@@ -927,7 +927,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:send_command).and_return('=> :debug_mcp_health_check')
         allow(manager).to receive(:disconnect)
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(client).to have_received(:send_command_no_wait).with("c", force: true)
@@ -940,7 +940,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:send_command).and_return('=> :debug_mcp_health_check')
         allow(manager).to receive(:disconnect)
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(client).to have_received(:auto_repause!)
@@ -957,7 +957,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:send_command).and_return('=> :debug_mcp_health_check')
         allow(manager).to receive(:disconnect)
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(client).to have_received(:wake_io_blocked_process).with(3000)
@@ -969,7 +969,7 @@ RSpec.describe DebugMcp::Tools::Connect do
         allow(client).to receive(:send_command).and_return('=> :debug_mcp_health_check')
         allow(manager).to receive(:disconnect)
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(client).not_to have_received(:auto_repause!)
@@ -984,7 +984,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           { success: true, pid: "12345", output: "ok", session_id: "session_12345" }
         end
 
-        described_class.call(force_reset: true, server_context: server_context)
+        described_class.call(protocol: "console", force_reset: true, server_context: server_context)
       end
 
       it "performs health check after connecting" do
@@ -992,7 +992,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p :debug_mcp_health_check", timeout: 5)
           .and_return('=> :debug_mcp_health_check')
 
-        described_class.call(force_reset: true, server_context: server_context)
+        described_class.call(protocol: "console", force_reset: true, server_context: server_context)
 
         expect(client).to have_received(:send_command)
           .with("p :debug_mcp_health_check", timeout: 5)
@@ -1003,7 +1003,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p :debug_mcp_health_check", timeout: 5)
           .and_return('=> nil')
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Health check failed")
@@ -1015,7 +1015,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p :debug_mcp_health_check", timeout: 5)
           .and_raise(DebugMcp::TimeoutError, "timeout")
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Health check timed out")
@@ -1037,7 +1037,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("p :debug_mcp_health_check", timeout: 5)
           .and_return('=> :debug_mcp_health_check')
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Connected to debug session")
@@ -1050,7 +1050,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           DebugMcp::ConnectionError, "Connection timed out: the debug process did not respond."
         )
 
-        response = described_class.call(server_context: server_context)
+        response = described_class.call(protocol: "console", server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("force_reset: true")
@@ -1061,7 +1061,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           DebugMcp::ConnectionError, "Connection timed out: the debug process did not respond."
         )
 
-        response = described_class.call(force_reset: true, server_context: server_context)
+        response = described_class.call(protocol: "console", force_reset: true, server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("restarted")
@@ -1084,7 +1084,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with(12345)
           .and_return([3000])
 
-        response = described_class.call(port: 12345, server_context: server_context)
+        response = described_class.call(protocol: "console", port: 12345, server_context: server_context)
         text = response_text(response)
 
         expect(DebugMcp::TcpSessionDiscovery).to have_received(:container_web_ports).with(12345)
@@ -1127,7 +1127,7 @@ RSpec.describe DebugMcp::Tools::Connect do
           .with("delete 1")
           .and_return("")
 
-        response = described_class.call(port: 12345, server_context: server_context)
+        response = described_class.call(protocol: "console", port: 12345, server_context: server_context)
         text = response_text(response)
 
         expect(text).to include("Auto-escaped signal trap context")
@@ -1140,7 +1140,7 @@ RSpec.describe DebugMcp::Tools::Connect do
 
         allow(DebugMcp::TcpSessionDiscovery).to receive(:container_web_ports)
 
-        described_class.call(port: 12345, server_context: local_context)
+        described_class.call(protocol: "console", port: 12345, server_context: local_context)
 
         expect(DebugMcp::TcpSessionDiscovery).not_to have_received(:container_web_ports)
       end
@@ -1148,7 +1148,7 @@ RSpec.describe DebugMcp::Tools::Connect do
       it "does not call container_web_ports when no port specified" do
         allow(DebugMcp::TcpSessionDiscovery).to receive(:container_web_ports)
 
-        described_class.call(server_context: server_context)
+        described_class.call(protocol: "console", server_context: server_context)
 
         expect(DebugMcp::TcpSessionDiscovery).not_to have_received(:container_web_ports)
       end
@@ -1171,7 +1171,7 @@ RSpec.describe DebugMcp::Tools::Connect do
 
         allow(DebugMcp::TcpSessionDiscovery).to receive(:container_web_ports)
 
-        described_class.call(port: 12345, server_context: server_context)
+        described_class.call(protocol: "console", port: 12345, server_context: server_context)
 
         expect(DebugMcp::TcpSessionDiscovery).not_to have_received(:container_web_ports)
       end

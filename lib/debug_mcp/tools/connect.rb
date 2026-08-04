@@ -51,12 +51,12 @@ module DebugMcp
           },
           remote: {
             type: "boolean",
-            description: "Set to true when the target process is in a different PID namespace " \
-                         "(e.g., Docker container connected via Unix socket volume mount). " \
-                         "Required because OS signals cannot cross PID namespaces — without this, " \
-                         "pause/resume will fail. " \
-                         "Not needed for TCP connections (auto-detected) or local Unix sockets. " \
-                         "Default: auto-detect (TCP → true, Unix socket → false).",
+            description: "Set to true when the target process runs in a different PID namespace " \
+                         "or file system (e.g., a Docker container, via TCP or a Unix socket " \
+                         "volume mount). Breakpoint source paths and file access are then " \
+                         "resolved through the debug session instead of the local file system. " \
+                         "Default: false (local process). Required for containers — without it, " \
+                         "breakpoints will fail to verify against container paths.",
           },
           auto_escape: {
             type: "boolean",
@@ -70,11 +70,12 @@ module DebugMcp
           },
           protocol: {
             type: "string",
-            enum: %w[console dap],
-            description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
-                         "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
-                         "Protocol: structured data, exception breakpoints for arbitrary classes, " \
-                         "and uniform pause for local/remote targets.",
+            enum: %w[dap console],
+            description: "Wire protocol for the debug gem connection. 'dap' (default) uses the " \
+                         "Debug Adapter Protocol: structured data, exception breakpoints for " \
+                         "arbitrary classes, and uniform pause for local/remote targets. " \
+                         "'console' is the legacy text protocol (deprecated; will be removed " \
+                         "after the DAP verification period).",
           },
         },
       )
@@ -87,7 +88,8 @@ module DebugMcp
                  protocol: nil, server_context:)
           manager = server_context[:session_manager]
 
-          if protocol.to_s == "dap"
+          # DAP is the default; 'console' selects the legacy text protocol.
+          unless protocol.to_s == "console"
             return call_dap(manager, path: path, host: host, port: port,
                             session_id: session_id, remote: remote, force_reset: force_reset,
                             restore_breakpoints: restore_breakpoints)

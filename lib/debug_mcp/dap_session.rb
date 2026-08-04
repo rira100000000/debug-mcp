@@ -38,9 +38,11 @@ module DebugMcp
     # debug gem cannot map source paths for breakpoints.
     def self.connect(path: nil, host: nil, port: nil, pause: true, connect_timeout: nil,
                      localfs: nil, initial_stop_wait: DapClient::INITIAL_STOP_WAIT)
-      # Same default as DapClient: UNIX sockets are local; TCP is assumed
-      # remote (Docker etc.) unless told otherwise.
-      localfs = !path.nil? if localfs.nil?
+      # Default to a local debuggee (breakpoint paths resolve on this file
+      # system) — Docker/remote callers must pass localfs: false explicitly
+      # (via connect's remote: true), same as the console protocol's
+      # unix-socket Docker convention.
+      localfs = true if localfs.nil?
 
       client = DapClient.new
       result = client.connect(path: path, host: host, port: port, pause: pause,

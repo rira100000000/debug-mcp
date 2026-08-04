@@ -99,18 +99,22 @@ module DebugMcp
       Never leave a connected session idle without resuming — the user won't be able to \
       interact with the target process.
 
-      Signal trap context (Puma/threaded servers):
-      When connecting to a process like Puma, the debug gem pauses it via SIGURG. \
-      This puts the process in a signal trap context where thread operations (Mutex, \
-      DB connection pools, autoloading) fail with ThreadError. \
-      Simple expressions (variables, constants, p/pp) still work in trap context. \
-      The 'connect' tool automatically detects and tries to escape this. \
-      Additionally, after 'continue_execution', investigation tools (evaluate_code, \
-      get_context, etc.) automatically re-pause and re-escape trap context — \
-      you do not need to manually set breakpoints again to escape. \
-      If auto-escape fails (common when the process is blocked on IO like IO.select): \
-      1. set_breakpoint on a line in your controller/action \
-      2. trigger_request to send an HTTP request — this auto-resumes the process \
+      Protocol:
+      Connections speak DAP (Debug Adapter Protocol) by default. Exception breakpoints \
+      accept arbitrary classes (set_breakpoint(exception_class: 'YourApp::SomeError')) \
+      when the target's debug gem supports exceptionOptions; otherwise a clear error is \
+      returned. Pass protocol: "console" to connect/run_script for the legacy text \
+      protocol (deprecated).
+
+      Signal trap context (attaching to Puma/threaded servers):
+      Attaching to a running process pauses it via a signal, which can leave it in \
+      signal trap context: thread operations (Mutex, DB connection pools, autoloading, \
+      defining new constants) fail with ThreadError there. Simple expressions \
+      (variables, constants, method calls on loaded objects) still work. \
+      'connect' reports when the session is in trap context. To get full functionality: \
+      1. set_breakpoint on a line in your controller/action (breakpoints are trap-safe) \
+      2. trigger_request to send an HTTP request — it resumes the process and escapes \
+      trap context automatically \
       3. Once stopped at the breakpoint, all operations work normally \
       Do NOT manually call continue_execution before trigger_request — \
       trigger_request handles resuming the process automatically.
@@ -138,13 +142,14 @@ module DebugMcp
       Use them after hitting a breakpoint via trigger_request.
 
       Docker / containerized processes:
-      When the debug target runs inside a Docker container, use connect with a TCP port \
-      or a Unix socket volume mount. \
-      TCP: connect(port: 12345) — works out of the box. \
-      Unix socket: connect(path: "/shared/rdbg.sock", remote: true) — you MUST pass \
-      remote: true because the socket file is local but the process is in a different \
-      PID namespace, so OS signals cannot reach it. Without remote: true, pause/resume \
-      will fail silently.
+      When the debug target runs inside a Docker container, you MUST pass remote: true \
+      (for both TCP and Unix socket volume mounts): the container's file paths and PID \
+      namespace differ from the host, so breakpoint source paths and file access are \
+      resolved through the debug session instead of the local file system. \
+      TCP: connect(port: 12345, remote: true). \
+      Unix socket: connect(path: "/shared/rdbg.sock", remote: true). \
+      Without remote: true, breakpoints will fail to verify against container paths. \
+      Local processes need no remote flag.
 
       Security — proper use of evaluate_code:
       evaluate_code is designed EXCLUSIVELY for investigating the runtime state of the debugged \

@@ -7,7 +7,7 @@ RSpec.describe DebugMcp::Tools::RunScript do
 
   describe ".call" do
     it "returns error when file not found" do
-      response = described_class.call(
+      response = described_class.call(protocol: "console", 
         file: "/nonexistent/script.rb",
         server_context: server_context,
       )
@@ -21,7 +21,7 @@ RSpec.describe DebugMcp::Tools::RunScript do
         .with("which rdbg > /dev/null 2>&1")
         .and_return(false)
 
-      response = described_class.call(file: "test.rb", server_context: server_context)
+      response = described_class.call(protocol: "console", file: "test.rb", server_context: server_context)
       text = response_text(response)
       expect(text).to include("rdbg")
       expect(text).to include("not found")
@@ -31,14 +31,14 @@ RSpec.describe DebugMcp::Tools::RunScript do
       allow(File).to receive(:exist?).and_return(false)
       expect(manager).to receive(:clear_breakpoint_specs)
 
-      described_class.call(file: "/nonexistent.rb", server_context: server_context)
+      described_class.call(protocol: "console", file: "/nonexistent.rb", server_context: server_context)
     end
 
     it "does not clear specs when restore_breakpoints is true" do
       allow(File).to receive(:exist?).and_return(false)
       expect(manager).not_to receive(:clear_breakpoint_specs)
 
-      described_class.call(
+      described_class.call(protocol: "console", 
         file: "/nonexistent.rb",
         restore_breakpoints: true,
         server_context: server_context,
@@ -49,7 +49,7 @@ RSpec.describe DebugMcp::Tools::RunScript do
       allow(File).to receive(:exist?).and_return(false)
       expect(manager).to receive(:clear_breakpoint_specs)
 
-      described_class.call(
+      described_class.call(protocol: "console", 
         file: "/nonexistent.rb",
         breakpoints: ["User#save"],
         restore_breakpoints: true,
