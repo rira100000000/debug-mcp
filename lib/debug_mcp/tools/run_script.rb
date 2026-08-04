@@ -86,9 +86,9 @@ module DebugMcp
           end
 
           # Verify rdbg is available
-          unless system("which rdbg > /dev/null 2>&1")
+          unless rdbg_available?
             return MCP::Tool::Response.new([{ type: "text", text:
-              "Error: 'rdbg' command not found. Install the debug gem: gem install debug" }])
+              "Error: '#{rdbg_command}' command not found. Install the debug gem: gem install debug" }])
           end
 
           # Start rdbg with --open so we can connect to it.
@@ -96,7 +96,7 @@ module DebugMcp
           # pauses at line 1, giving us time to set breakpoints before execution.
           debug_port = port || find_available_port
           has_initial_bps = breakpoints&.any?
-          cmd = ["rdbg", "--open", "--port=#{debug_port}"]
+          cmd = [rdbg_command, "--open", "--port=#{debug_port}"]
           cmd << "--nonstop" unless has_initial_bps
           cmd += ["--", file, *args]
 
@@ -280,13 +280,13 @@ module DebugMcp
           unless File.exist?(file)
             return MCP::Tool::Response.new([{ type: "text", text: "Error: File not found: #{file}" }])
           end
-          unless system("which rdbg > /dev/null 2>&1")
+          unless rdbg_available?
             return MCP::Tool::Response.new([{ type: "text", text:
-              "Error: 'rdbg' command not found. Install the debug gem: gem install debug" }])
+              "Error: '#{rdbg_command}' command not found. Install the debug gem: gem install debug" }])
           end
 
           debug_port = port || find_available_port
-          cmd = ["rdbg", "--open", "--port=#{debug_port}", "--", file, *args]
+          cmd = [rdbg_command, "--open", "--port=#{debug_port}", "--", file, *args]
 
           stdout_tmpfile = Tempfile.create(["debug-mcp-stdout-", ".log"])
           stdout_path = stdout_tmpfile.path
@@ -439,6 +439,23 @@ module DebugMcp
         rescue DebugMcp::Error
           # If continue fails (e.g., program exited), return what we have
           [output, skipped || false]
+        end
+
+        # The rdbg executable used to launch debuggees. DEBUG_MCP_RDBG
+        # overrides it (e.g. a debug gem checkout's exe/rdbg for features
+        # not yet in the released gem) — a plain PATH prepend does not
+        # survive rbenv's PATH rewriting inside the MCP server process.
+        def rdbg_command
+          ENV["DEBUG_MCP_RDBG"] || "rdbg"
+        end
+
+        def rdbg_available?
+          rdbg = rdbg_command
+          if rdbg.include?("/")
+            File.executable?(rdbg)
+          else
+            system("which #{rdbg} > /dev/null 2>&1")
+          end
         end
 
         def find_available_port

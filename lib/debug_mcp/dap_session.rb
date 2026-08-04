@@ -161,14 +161,20 @@ module DebugMcp
       stdout_redirected = false
       begin
         # Unlike console sessions, DAP debuggees don't have StringIO loaded
-        # as a side effect of the debug gem's UI; require it explicitly.
-        # DAP evaluation runs in normal (non-trap) context, so require is safe.
-        @client.evaluate(
-          "begin; require 'stringio'; rescue LoadError; end; " \
-          '$__debug_mcp_cap = StringIO.new; $stdout = $__debug_mcp_cap; nil',
-          timeout: 3,
-        )
-        stdout_redirected = true
+        # as a side effect of the debug gem's UI; require it when missing.
+        # In signal trap context that require can raise ThreadError or hang
+        # (load lock), so it is guarded and the whole redirect is
+        # best-effort: on failure the eval simply runs without stdout capture.
+        begin
+          result = @client.evaluate(
+            "unless defined?(StringIO); begin; require 'stringio'; rescue Exception; nil; end; end; " \
+            "if defined?(StringIO); $__debug_mcp_cap = StringIO.new; $stdout = $__debug_mcp_cap; :redirected; end",
+            timeout: 3,
+          )["result"]
+          stdout_redirected = result == ":redirected"
+        rescue DebugMcp::Error
+          stdout_redirected = false
+        end
 
         # The evaluate response is only a truncated display preview, so the
         # result value is staged in a global and its exact inspect / the
@@ -179,11 +185,14 @@ module DebugMcp
 
         value = eval_string("$__debug_mcp_val.inspect", max_bytes: EVAL_VALUE_MAX_BYTES) || "nil"
 
-        captured = eval_string(
-          "($stdout = STDOUT; $__debug_mcp_cap) ? $__debug_mcp_cap.string : nil",
-          max_bytes: EVAL_STDOUT_MAX_BYTES,
-        )
-        stdout_redirected = false
+        captured = nil
+        if stdout_redirected
+          captured = eval_string(
+            "($stdout = STDOUT; $__debug_mcp_cap) ? $__debug_mcp_cap.string : nil",
+            max_bytes: EVAL_STDOUT_MAX_BYTES,
+          )
+          stdout_redirected = false
+        end
 
         error = eval_string("$__debug_mcp_err.tap { $__debug_mcp_val = nil }")
 

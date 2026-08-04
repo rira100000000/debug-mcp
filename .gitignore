@@ -1,5 +1,6 @@
 plan.md
 /doc/
+/verification/
 .mcp.json
 .claude/
 .ruby-lsp/

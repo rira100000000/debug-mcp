@@ -78,6 +78,8 @@ RSpec.describe DebugMcp::DapSession do
           srv.send_response(req, body: { result: "\"#{slice}\"", variablesReference: 0 })
         when "$__debug_mcp_str = nil"
           srv.send_response(req, body: { result: "nil", variablesReference: 0 })
+        when /\$__debug_mcp_cap = StringIO\.new.*:redirected/m
+          srv.send_response(req, body: { result: ":redirected", variablesReference: 0 })
         else
           entry = evaluate_map.find { |pattern, _| pattern === expr }
           result = entry ? entry[1] : "nil"
