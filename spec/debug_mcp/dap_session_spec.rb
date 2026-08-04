@@ -332,6 +332,60 @@ RSpec.describe DebugMcp::DapSession do
       expect(session.breakpoint_count).to eq(0)
     end
 
+    it "degrades gracefully when a second thread stops while already stopped" do
+      sent = false
+      session = start_session(on_request: lambda { |srv, req|
+        next false unless req["command"] == "evaluate" &&
+                          req.dig("arguments", "expression") == "trigger" && !sent
+
+        sent = true
+        srv.send_event("stopped", { reason: "breakpoint", threadId: 4, allThreadsStopped: true })
+        srv.send_response(req, body: { result: "ok", variablesReference: 0 })
+        true
+      })
+      client = session.client
+
+      # The degrading stopped event arrives mid-request, so even the
+      # in-flight evaluate aborts immediately instead of timing out.
+      expect { client.evaluate("trigger") }
+        .to raise_error(DebugMcp::SessionError, /stopped simultaneously/)
+
+      expect(client.degraded?).to be true
+      expect { client.evaluate("1 + 1") }
+        .to raise_error(DebugMcp::SessionError, /stopped simultaneously/)
+      expect { client.stack_trace }
+        .to raise_error(DebugMcp::SessionError, /stopped simultaneously/)
+
+      context = session.context_text
+      expect(context).to include("WARNING")
+      expect(context).to include("stopped simultaneously")
+      expect(context).to include("=== Breakpoints ===")
+
+      report = session.stop_report({ "reason" => "breakpoint" })
+      expect(report).to include("WARNING")
+      expect(report).to include("one_shot")
+
+      expect { session.run_debug_command("info threads") }.not_to raise_error
+    end
+
+    it "treats same-thread duplicate stopped events as attach races, not degradation" do
+      sent = false
+      session = start_session(on_request: lambda { |srv, req|
+        next false unless req["command"] == "evaluate" &&
+                          req.dig("arguments", "expression") == "trigger" && !sent
+
+        sent = true
+        srv.send_event("stopped", { reason: "pause", threadId: 1, allThreadsStopped: true })
+        srv.send_response(req, body: { result: "ok", variablesReference: 0 })
+        true
+      })
+      client = session.client
+
+      client.evaluate("trigger")
+
+      expect(client.degraded?).to be false
+    end
+
     it "detects duplicate method breakpoints in its own registry" do
       session = start_session(on_request: lambda { |srv, req|
         expr = req.dig("arguments", "expression")

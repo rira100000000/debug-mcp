@@ -47,6 +47,7 @@ module DebugMcp
       @output_buffer = []
       @current_frame_id = nil
       @capabilities = {}
+      @multi_stop_thread_ids = nil
       @mutex = Mutex.new
     end
 
@@ -60,6 +61,24 @@ module DebugMcp
 
     def terminated?
       @terminated
+    end
+
+    # True when multiple threads hit breakpoints in the same suspend window.
+    # The debug gem's DAP session cannot serve frame-dependent requests in
+    # this state (its session thread wedges processing the queued suspends),
+    # so frame/eval operations fail fast instead of timing out. The state is
+    # unrecoverable for this connection — only detach/disconnect helps.
+    def degraded?
+      !!@multi_stop_thread_ids
+    end
+
+    def degraded_error_message
+      ids = (@multi_stop_thread_ids || []).join(", ")
+      "#{@multi_stop_thread_ids&.size || 2} threads are stopped simultaneously (thread ids: #{ids}). " \
+      "The debug gem's DAP session cannot inspect frames or evaluate code in this state. " \
+      "Still available: run_debug_command (e.g. 'info threads'), remove_breakpoint, " \
+      "continue_execution, disconnect. To debug this code path without simultaneous stops, " \
+      "set the breakpoint with one_shot: true or a condition that matches a single thread, then re-run."
     end
 
     # Connect to a debug gem socket and perform the DAP handshake
@@ -149,9 +168,9 @@ module DebugMcp
 
     # Low-level escape hatch: send an arbitrary DAP request and return the
     # response body. Raises SessionError when the response reports failure.
-    def request(command, arguments = nil, timeout: DEFAULT_TIMEOUT)
+    def request(command, arguments = nil, timeout: DEFAULT_TIMEOUT, abort_when_degraded: false)
       ensure_connected!
-      @mutex.synchronize { send_request(command, arguments, timeout: timeout) }
+      @mutex.synchronize { send_request(command, arguments, timeout: timeout, abort_when_degraded: abort_when_degraded) }
     end
 
     # Fire-and-forget request write WITHOUT taking the mutex or reading the
@@ -184,13 +203,14 @@ module DebugMcp
     # "variablesReference" => Integer }.
     def evaluate(expression, frame_id: nil, context: "repl", timeout: DEFAULT_TIMEOUT)
       ensure_connected!
+      ensure_not_degraded!
       @mutex.synchronize do
         fid = frame_id || current_frame_id_locked(timeout: timeout)
         send_request("evaluate", {
           expression: expression,
           frameId: fid,
           context: context,
-        }, timeout: timeout)
+        }, timeout: timeout, abort_when_degraded: true)
       end
     end
 
@@ -307,6 +327,7 @@ module DebugMcp
 
     def stack_trace(thread_id: nil, start_frame: 0, levels: 100, timeout: DEFAULT_TIMEOUT)
       ensure_connected!
+      ensure_not_degraded!
       @mutex.synchronize do
         stack_trace_locked(thread_id: thread_id, start_frame: start_frame,
                            levels: levels, timeout: timeout)
@@ -314,12 +335,14 @@ module DebugMcp
     end
 
     def scopes(frame_id, timeout: DEFAULT_TIMEOUT)
-      body = request("scopes", { frameId: frame_id }, timeout: timeout)
+      ensure_not_degraded!
+      body = request("scopes", { frameId: frame_id }, timeout: timeout, abort_when_degraded: true)
       body["scopes"] || []
     end
 
     def variables(variables_reference, timeout: DEFAULT_TIMEOUT)
-      body = request("variables", { variablesReference: variables_reference }, timeout: timeout)
+      ensure_not_degraded!
+      body = request("variables", { variablesReference: variables_reference }, timeout: timeout, abort_when_degraded: true)
       body["variables"] || []
     end
 
@@ -341,6 +364,15 @@ module DebugMcp
       raise SessionError, "Not connected to a DAP session. Use 'connect' to establish a connection."
     end
 
+    # Frame-dependent requests (stackTrace/scopes/variables/evaluate) never
+    # get a response once the session is degraded by a simultaneous
+    # multi-thread stop — fail fast with guidance instead of timing out.
+    def ensure_not_degraded!
+      return unless degraded?
+
+      raise SessionError, degraded_error_message
+    end
+
     def abort_connection
       if @socket && !@socket.closed?
         @socket.close rescue nil
@@ -351,6 +383,7 @@ module DebugMcp
       @stopped = false
       @thread_id = nil
       @current_frame_id = nil
+      @multi_stop_thread_ids = nil
       @stopped_events.clear
     end
 
@@ -367,8 +400,11 @@ module DebugMcp
 
     # Send one request and read messages until its response arrives.
     # Events read in the meantime are dispatched to handle_message.
+    # abort_when_degraded: give up as soon as a mid-wait stopped event flips
+    # the session into the degraded state (the pending frame request will
+    # never be answered) instead of running out the full timeout.
     # Must be called while holding @mutex.
-    def send_request(command, arguments = nil, timeout: DEFAULT_TIMEOUT)
+    def send_request(command, arguments = nil, timeout: DEFAULT_TIMEOUT, abort_when_degraded: false)
       seq = (@seq += 1)
       msg = { seq: seq, type: "request", command: command }
       msg[:arguments] = arguments unless arguments.nil?
@@ -376,6 +412,8 @@ module DebugMcp
 
       deadline = Time.now + timeout
       loop do
+        raise SessionError, degraded_error_message if abort_when_degraded && degraded?
+
         m = read_message(deadline)
         if m["type"] == "response" && m["request_seq"] == seq
           unless m["success"]
@@ -438,7 +476,7 @@ module DebugMcp
         threadId: tid,
         startFrame: start_frame,
         levels: levels,
-      }, timeout: timeout)
+      }, timeout: timeout, abort_when_degraded: true)
       body["stackFrames"] || []
     end
 
@@ -479,7 +517,17 @@ module DebugMcp
         # (both the live suspend event and the configurationDone synthetic
         # stopped event are sent). @stopped is flipped to false only after
         # a resume request is acknowledged, so genuine stops are kept.
-        unless @stopped
+        if @stopped
+          # A stopped event for a DIFFERENT thread while already stopped
+          # means several threads hit breakpoints in the same suspend
+          # window — the state the debug gem's DAP session cannot serve
+          # (see #degraded?). Same-thread duplicates are attach races.
+          tid = body["threadId"]
+          if tid && @thread_id && tid != @thread_id
+            @multi_stop_thread_ids ||= [@thread_id]
+            @multi_stop_thread_ids << tid unless @multi_stop_thread_ids.include?(tid)
+          end
+        else
           @stopped = true
           @thread_id = body["threadId"] || @thread_id
           @current_frame_id = nil

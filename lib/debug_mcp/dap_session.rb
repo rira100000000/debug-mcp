@@ -551,6 +551,8 @@ module DebugMcp
         lines << "\n#{snippet}" if snippet
       end
 
+      lines << "\nWARNING: #{@client.degraded_error_message}" if @client.degraded?
+
       lines.compact.join("\n")
     end
 
@@ -576,6 +578,11 @@ module DebugMcp
     def context_text
       ensure_stopped!
       parts = []
+
+      if @client.degraded?
+        return "WARNING: #{@client.degraded_error_message}\n\n" \
+               "=== Breakpoints ===\n#{breakpoints_text}"
+      end
 
       frames = safe_stack_trace(levels: 100)
       frame = frames.first
