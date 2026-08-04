@@ -261,7 +261,10 @@ module DebugMcp
           end
 
           response = build_dap_result_response(session, result, method, url,
-                                               http_thread, http_holder, timeout_sec)
+                                               http_thread, http_holder, timeout_sec,
+                                               request_id: request_id,
+                                               event_limits: formatter_limits,
+                                               include_debug_eval: include_debug_eval)
           response = append_captured_logs(response, log_capture)
           append_notifications_events(response, session, request_id, subscriber_ready,
                                       limits: formatter_limits,
@@ -331,13 +334,21 @@ module DebugMcp
           false
         end
 
-        def build_dap_result_response(session, result, method, url, http_thread, http_holder, timeout)
+        def build_dap_result_response(session, result, method, url, http_thread, http_holder, timeout,
+                                      request_id: nil, event_limits: nil, include_debug_eval: false)
           case result[:type]
           when :stopped
             handled = session.handle_stop_outcome(result)
-            # Save pending HTTP info so continue_execution can retrieve the response
+            # Save pending HTTP info so continue_execution can retrieve the
+            # response — and the request's remaining Rails Events: the events
+            # rendered below (up to this stop) are high-watermarked in
+            # :last_event_ts by append_notifications_events, and continue
+            # appends only what happened after it.
             session.pending_http = { thread: http_thread, holder: http_holder,
-                                     method: method, url: url, started_at: Time.now }
+                                     method: method, url: url, started_at: Time.now,
+                                     request_id: request_id, event_limits: event_limits,
+                                     include_debug_eval: include_debug_eval,
+                                     last_event_ts: 0.0 }
             text = "HTTP #{method} #{url} — request sent.\n\n" \
                    "Breakpoint hit:\n#{handled[:text]}\n\n" \
                    "The request is paused at the breakpoint. " \
@@ -724,11 +735,12 @@ module DebugMcp
           return response unless subscriber_ready
           return response unless client&.connected? && client.paused
 
-          events = NotificationsSubscriber.fetch_by_request_id(client, request_id)
-          return response if events.nil? || events.empty?
-
-          formatted = EventFormatter.format(events, limits: limits, include_debug_eval: include_debug_eval)
-          return response if formatted.nil? || formatted.empty?
+          pending = client.respond_to?(:pending_http) ? client.pending_http : nil
+          watermark = pending && pending[:request_id] == request_id ? pending : nil
+          formatted = formatted_events_text(client, request_id,
+                                            limits: limits, include_debug_eval: include_debug_eval,
+                                            watermark: watermark)
+          return response unless formatted
 
           existing = response.content.first
           return response unless existing.is_a?(Hash) && existing[:type] == "text"
@@ -737,6 +749,28 @@ module DebugMcp
           MCP::Tool::Response.new([{ type: "text", text: updated_text }])
         rescue StandardError
           response
+        end
+
+        # Fetch and format the request's events. When since_ts is given, only
+        # events after it are included (the delta since the last render).
+        # When a watermark hash is given, its :last_event_ts is raised to the
+        # newest fetched timestamp so the next render starts there.
+        # Returns the formatted text, or nil when there is nothing to show.
+        def formatted_events_text(client, request_id, limits: EventFormatter::DEFAULT_LIMITS,
+                                  include_debug_eval: false, since_ts: nil, watermark: nil)
+          events = NotificationsSubscriber.fetch_by_request_id(client, request_id)
+          return nil if events.nil? || events.empty?
+
+          if watermark
+            max_ts = events.map { |e| e[:timestamp].to_f }.max
+            watermark[:last_event_ts] = [watermark[:last_event_ts].to_f, max_ts].max
+          end
+
+          events = events.select { |e| e[:timestamp].to_f > since_ts } if since_ts
+          return nil if events.empty?
+
+          formatted = EventFormatter.format(events, limits: limits, include_debug_eval: include_debug_eval)
+          formatted.nil? || formatted.empty? ? nil : formatted
         end
 
         # Merge user-supplied event_limits hash into the DEFAULT_LIMITS.

@@ -80,6 +80,56 @@ RSpec.describe "DAP tool branches" do
 
       expect(response_text(response)).to include("RUNNING (not paused)")
     end
+
+    it "re-pauses after the pending request completes and appends the events delta" do
+      holder = { done: true, response: { status: 200, headers: {}, body: "{}" } }
+      thread = instance_double(Thread)
+      allow(thread).to receive(:join)
+      allow(thread).to receive(:alive?).and_return(false)
+      pending = { thread: thread, holder: holder, method: "GET", url: "http://x/users",
+                  started_at: Time.now, request_id: "req-9", event_limits: nil,
+                  include_debug_eval: false, last_event_ts: 5.0 }
+      allow(session).to receive(:pending_http).and_return(pending)
+      allow(session).to receive(:continue_execution).and_return({ type: :interrupted })
+      allow(session).to receive(:handle_stop_outcome).and_return({ type: :interrupted, text: nil })
+      allow(session).to receive(:auto_repause!).and_return(true)
+      allow(DebugMcp::NotificationsSubscriber).to receive(:fetch_by_request_id)
+        .with(session, "req-9")
+        .and_return([
+          { name: "sql.active_record", timestamp: 4.0, duration_ms: 1.0, source: :request,
+            data: { sql: "SELECT before_bp", query_name: "", binds: [], cached: false } },
+          { name: "sql.active_record", timestamp: 6.0, duration_ms: 1.0, source: :request,
+            data: { sql: "SELECT after_bp", query_name: "", binds: [], cached: false } },
+        ])
+
+      response = described_class.call(server_context: server_context)
+      text = response_text(response)
+
+      expect(text).to include("re-paused")
+      expect(text).to include("--- Rails Events (since breakpoint) ---")
+      expect(text).to include("SELECT after_bp")
+      expect(text).not_to include("SELECT before_bp") # already shown at the BP stop
+      expect(pending[:last_event_ts]).to eq(6.0)
+    end
+
+    it "keeps the pending info when stopping mid-request so a later continue delivers the response" do
+      holder = { done: false }
+      thread = instance_double(Thread)
+      allow(thread).to receive(:join)
+      allow(thread).to receive(:alive?).and_return(true)
+      pending = { thread: thread, holder: holder, method: "GET", url: "http://x/users",
+                  started_at: Time.now, request_id: "req-9", last_event_ts: 0.0 }
+      allow(session).to receive(:pending_http).and_return(pending)
+      allow(session).to receive(:continue_execution).and_return({ type: :stopped, body: {} })
+      allow(session).to receive(:handle_stop_outcome).and_return({ type: :stopped, text: "Stop by: breakpoint" })
+      allow(DebugMcp::NotificationsSubscriber).to receive(:fetch_by_request_id).and_return([])
+
+      response = described_class.call(server_context: server_context)
+
+      expect(response_text(response)).to include("Request still in progress")
+      expect(session).to have_received(:pending_http=).with(nil)
+      expect(session).to have_received(:pending_http=).with(pending)
+    end
   end
 
   describe DebugMcp::Tools::EvaluateCode do

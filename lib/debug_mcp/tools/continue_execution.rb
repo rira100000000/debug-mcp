@@ -2,6 +2,7 @@
 
 require "mcp"
 require_relative "dap_tool_support"
+require_relative "../event_formatter"
 
 module DebugMcp
   module Tools
@@ -9,6 +10,8 @@ module DebugMcp
       description "[Control] Resume execution of the paused Ruby process. " \
                   "Continues until the next breakpoint is hit or the program finishes. " \
                   "If the program exits, the final output including any exception details will be returned. " \
+                  "When a trigger_request left an HTTP request in flight, its response and the " \
+                  "request's remaining Rails Events (since the breakpoint) are appended on completion. " \
                   "Use 'finish' to run until the current method/block returns instead. " \
                   "Tip: To catch exceptions before they crash the process, use " \
                   "set_breakpoint(exception_class: 'NoMethodError') before continuing."
@@ -131,15 +134,34 @@ module DebugMcp
           end
           handled = client.handle_stop_outcome(result, exit_header: "Program finished execution.")
 
+          # When the pending request completed, re-pause (best-effort) so the
+          # request's remaining Rails Events can be fetched and appended —
+          # the same post-request state trigger_request leaves behind.
+          repaused = false
+          if handled[:type] == :interrupted && pending
+            repaused = begin
+              client.auto_repause!
+              true
+            rescue DebugMcp::Error
+              false
+            end
+          end
+
           text = case handled[:type]
           when :stopped
             "Execution resumed.\n\n#{handled[:text]}"
           when :terminated
             handled[:text]
           when :interrupted
-            ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
-            "The pending HTTP request completed before any breakpoint was hit.\n" \
-            "Any investigation tool will pause the process again."
+            if repaused
+              "The pending HTTP request completed before any breakpoint was hit.\n" \
+              "The process has been re-paused. You can set breakpoints, evaluate code, " \
+              "or use 'trigger_request' again."
+            else
+              ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
+              "The pending HTTP request completed before any breakpoint was hit.\n" \
+              "Any investigation tool will pause the process again."
+            end
           else # :timeout
             base = if has_breakpoints
               ">>> PROCESS STATE: RUNNING (not paused) <<<\n\n" \
@@ -163,7 +185,37 @@ module DebugMcp
           end
 
           text = append_http_response(text, pending)
+          text = append_pending_events(text, client, pending)
+
+          # A stop before the request finished (another breakpoint
+          # mid-request): keep the pending info so a later continue still
+          # delivers the HTTP response and the remaining events.
+          if pending && !pending[:holder][:done] && handled[:type] == :stopped
+            client.pending_http = pending
+          end
+
           MCP::Tool::Response.new([{ type: "text", text: text }])
+        end
+
+        # Append the pending request's Rails Events that happened AFTER the
+        # last render (the breakpoint stop that created the pending state).
+        # DAP sessions only — console pending_http has no :request_id.
+        def append_pending_events(text, client, pending)
+          return text unless pending && pending[:request_id]
+          return text unless client.connected? && client.paused
+
+          formatted = DebugMcp::Tools::TriggerRequest.send(
+            :formatted_events_text, client, pending[:request_id],
+            limits: pending[:event_limits] || DebugMcp::EventFormatter::DEFAULT_LIMITS,
+            include_debug_eval: pending[:include_debug_eval] ? true : false,
+            since_ts: pending[:last_event_ts].to_f,
+            watermark: pending,
+          )
+          return text unless formatted
+
+          "#{text}\n\n--- Rails Events (since breakpoint) ---\n#{formatted}"
+        rescue StandardError
+          text
         end
 
         # Join the pending HTTP thread and append the response to the text.
