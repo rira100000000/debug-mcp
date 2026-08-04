@@ -19,6 +19,10 @@ module DebugMcp
   class DapSession
     EVAL_TIMEOUT = 15
     CONTINUE_TIMEOUT = 30
+    # How long to wait for a `,break Class#method` to show up in the
+    # debugger's breakpoint list (command processing is asynchronous and can
+    # take seconds when the class is not defined yet).
+    METHOD_BP_VERIFY_TIMEOUT = 6
 
     # Pattern for detecting framework/gem frames in call stacks (kept in
     # sync with Tools::GetContext::FRAMEWORK_PATH_PATTERN).
@@ -324,25 +328,51 @@ module DebugMcp
 
     # Set a method breakpoint (e.g. "User#save"). DAP's setFunctionBreakpoints
     # is a no-op in the debug gem, so this goes through the `,COMMAND`
-    # console passthrough.
+    # console passthrough. The passthrough is asynchronous — the debuggee
+    # queues the command and emits its output as later output events — so the
+    # drained text can be empty or partial. The debugger's breakpoint list is
+    # the authority on whether the breakpoint exists: poll it until the entry
+    # appears or the deadline passes. When the class is not defined yet the
+    # debug gem registers the breakpoint as "(pending)" and activates it once
+    # the class/method is defined; that counts as success here.
     def set_method_breakpoint(spec, condition: nil)
+      if (dup = @breakpoints.values.find { |b| b.type == :method && b.spec == spec && b.condition == condition })
+        return { text: "Already set: breakpoint ##{dup.number} exists for #{spec}. No new breakpoint created." }
+      end
+
       command = "break #{spec}"
       command += " if: #{condition}" if condition
-      output = @client.run_debug_command(command)
-      first_line = output.lines.first&.strip || ""
+      collected = @client.run_debug_command(command)
 
-      if first_line.empty? || first_line.match?(/unknown|not found|Unknown/i)
-        return { text: "Error: Could not set method breakpoint '#{spec}'. Debugger output:\n#{output}".strip, error: true }
-      end
-      if first_line.include?("duplicated")
-        return { text: "Already set: a breakpoint already exists for #{spec}. No new breakpoint created.\n\n#{first_line}" }
+      status_line = nil
+      deadline = Time.now + METHOD_BP_VERIFY_TIMEOUT
+      loop do
+        listing = @client.run_debug_command("info breakpoints")
+        collected += listing
+        status_line = listing.lines.find { |l| method_bp_line?(l, spec) }
+        break if status_line || Time.now >= deadline
+
+        sleep 0.2
       end
 
+      if collected.include?("duplicated breakpoint")
+        return { text: "Already set: the debugger reports an existing breakpoint for #{spec}. No new breakpoint created." }
+      end
+      unless status_line
+        return { text: "Error: Could not set method breakpoint '#{spec}'. Debugger output:\n#{collected}".strip, error: true }
+      end
+
+      pending = status_line.include?("(pending)")
       bp = Breakpoint.new(number: next_number, type: :method, spec: spec,
-                          condition: condition, one_shot: false, verified: true)
+                          condition: condition, one_shot: false, verified: !pending)
       @breakpoints[bp.number] = bp
-      { text: "##{bp.number}  BP - Method  #{spec}#{condition ? " (condition: #{condition})" : ""}\n" \
-              "(debugger: #{first_line})" }
+      text = "##{bp.number}  BP - Method  #{spec}#{condition ? " (condition: #{condition})" : ""}"
+      text += if pending
+        " [pending: the class/method is not defined yet — activates once it is]"
+      else
+        "\n(debugger: #{status_line.strip})"
+      end
+      { text: text }
     end
 
     # Set an exception (catch) breakpoint via the DAP-standard
@@ -593,6 +623,7 @@ module DebugMcp
       when :method
         desc = "BP - Method  #{bp.spec}"
         desc += " (condition: #{bp.condition})" if bp.condition
+        desc += " [pending: activates when the class/method is defined]" unless bp.verified
         desc
       when :catch
         "BP - Catch  \"#{bp.spec}\" (subclasses included)"
@@ -620,15 +651,24 @@ module DebugMcp
     def delete_method_breakpoint(bp)
       output = @client.run_debug_command("info breakpoints")
       output.each_line do |line|
-        next unless line.include?("BP - Method") && line.include?(bp.spec)
+        next unless method_bp_line?(line, bp.spec)
         next unless (m = line.match(/#(\d+)/))
 
+        # A deferred breakpoint may have activated since it was set.
+        bp.verified = true unless line.include?("(pending)")
         @client.run_debug_command("delete #{m[1]}")
         return true
       end
       false
     rescue DebugMcp::Error
       false
+    end
+
+    # Does this `info breakpoints` line describe the method breakpoint for
+    # spec? Requires the spec to be delimited so "Foo#bar" does not match a
+    # line for "Foo#bar_baz". Matches both active and "(pending)" entries.
+    def method_bp_line?(line, spec)
+      line.match?(/BP - Method(?: \(pending\))?\s+#{Regexp.escape(spec)}(?:\s|$)/)
     end
 
     def run_and_wait(control, timeout:, &interrupt_check)

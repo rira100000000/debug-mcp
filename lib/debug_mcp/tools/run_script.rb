@@ -398,8 +398,7 @@ module DebugMcp
           else
             r = session.set_method_breakpoint(spec)
             if r[:error]
-              r[:text] += "\n(method breakpoints need the class to be defined; " \
-                          "set it with set_breakpoint after the class is loaded)"
+              r[:text] += "\n(check the spec format: 'Class#instance_method' or 'Class.class_method')"
             else
               manager.record_breakpoint("break #{spec}")
             end

@@ -237,6 +237,119 @@ RSpec.describe DebugMcp::DapSession do
         .to include(",break User#save")
     end
 
+    it "registers a deferred method breakpoint whose output arrives late (pending class)" do
+      # `,break` output is asynchronous: here the break command itself yields
+      # nothing, and the pending entry shows up only in the second
+      # `info breakpoints` poll — the shape of the original orphan-BP bug.
+      info_calls = 0
+      session = start_session(on_request: lambda { |srv, req|
+        expr = req.dig("arguments", "expression")
+        next false unless req["command"] == "evaluate" && expr&.start_with?(",")
+
+        srv.send_response(req, body: { result: "(rdbg:command) #{expr[1..]}", variablesReference: 0 })
+        if expr == ",info breakpoints"
+          info_calls += 1
+          if info_calls >= 2
+            srv.send_event("output", { category: "console",
+                                       output: "Unknown constant name: \"Later\"\n#0  BP - Method (pending)  Later#run\n" })
+          end
+        end
+        true
+      })
+
+      result = session.set_method_breakpoint("Later#run")
+
+      expect(result[:text]).to include("#1  BP - Method  Later#run")
+      expect(result[:text]).to include("pending")
+      expect(result[:error]).to be_nil
+      expect(session.breakpoint_count).to eq(1)
+      expect(session.breakpoints_text).to include("[pending")
+    end
+
+    it "removes a pending method breakpoint by method name" do
+      deleted = nil
+      session = start_session(on_request: lambda { |srv, req|
+        expr = req.dig("arguments", "expression")
+        next false unless req["command"] == "evaluate" && expr&.start_with?(",")
+
+        srv.send_response(req, body: { result: "(rdbg:command) #{expr[1..]}", variablesReference: 0 })
+        case expr
+        when ",info breakpoints", ",break Later#run"
+          srv.send_event("output", { category: "console",
+                                     output: "#3  BP - Method (pending)  Later#run\n" })
+        when /\A,delete (\d+)\z/
+          deleted = ::Regexp.last_match(1)
+        end
+        true
+      })
+
+      session.set_method_breakpoint("Later#run")
+      result = session.remove_breakpoints_by(method: "Later#run")
+
+      expect(result[:text]).to include("Deleted breakpoint #1")
+      expect(deleted).to eq("3")
+      expect(session.breakpoint_count).to eq(0)
+    end
+
+    it "reports an error when the method breakpoint never appears in the listing" do
+      stub_const("DebugMcp::DapSession::METHOD_BP_VERIFY_TIMEOUT", 0.4)
+      session = start_session(on_request: lambda { |srv, req|
+        expr = req.dig("arguments", "expression")
+        next false unless req["command"] == "evaluate" && expr&.start_with?(",")
+
+        srv.send_response(req, body: { result: "(rdbg:command) #{expr[1..]}", variablesReference: 0 })
+        if expr.start_with?(",break")
+          srv.send_event("output", { category: "console", output: "Not a constant name: \"lowercase\"\n" })
+        end
+        true
+      })
+
+      result = session.set_method_breakpoint("lowercase#nope")
+
+      expect(result[:error]).to be true
+      expect(result[:text]).to include("Could not set method breakpoint")
+      expect(result[:text]).to include("Not a constant name")
+      expect(session.breakpoint_count).to eq(0)
+    end
+
+    it "does not match a method breakpoint whose spec is a prefix of another" do
+      stub_const("DebugMcp::DapSession::METHOD_BP_VERIFY_TIMEOUT", 0.4)
+      session = start_session(on_request: lambda { |srv, req|
+        expr = req.dig("arguments", "expression")
+        next false unless req["command"] == "evaluate" && expr&.start_with?(",")
+
+        srv.send_response(req, body: { result: "(rdbg:command) #{expr[1..]}", variablesReference: 0 })
+        if expr == ",info breakpoints"
+          srv.send_event("output", { category: "console",
+                                     output: "#0  BP - Method  Foo#bar_baz at /app/foo.rb:9\n" })
+        end
+        true
+      })
+
+      result = session.set_method_breakpoint("Foo#bar")
+
+      expect(result[:error]).to be true
+      expect(session.breakpoint_count).to eq(0)
+    end
+
+    it "detects duplicate method breakpoints in its own registry" do
+      session = start_session(on_request: lambda { |srv, req|
+        expr = req.dig("arguments", "expression")
+        next false unless req["command"] == "evaluate" && expr&.start_with?(",")
+
+        srv.send_response(req, body: { result: "(rdbg:command) #{expr[1..]}", variablesReference: 0 })
+        srv.send_event("output", { category: "console",
+                                   output: "#0  BP - Method  User#save at /app/user.rb:5\n" })
+        true
+      })
+
+      session.set_method_breakpoint("User#save")
+      result = session.set_method_breakpoint("User#save")
+
+      expect(result[:text]).to include("Already set")
+      expect(session.breakpoint_count).to eq(1)
+    end
+
     it "removes a line breakpoint and re-syncs the file's set" do
       session = start_session
       session.set_line_breakpoint("/tmp/app.rb", 10)
