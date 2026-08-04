@@ -292,6 +292,92 @@ RSpec.describe "DAP tool branches" do
     end
   end
 
+  describe "trap-context escape via temporary dispatch breakpoint" do
+    it "defers setup, escapes at the dispatch stop, then continues to the user's breakpoint" do
+      allow(session).to receive(:eval_expression).with("defined?(Rails)").and_return('"constant"')
+      allow(session).to receive(:in_trap_context?).and_return(true, false)
+      allow(session).to receive(:run_debug_command) do |cmd|
+        case cmd
+        when /\Abreak ActionController::Metal#dispatch\z/
+          "#5  BP - Method  ActionController::Metal#dispatch"
+        when "info breakpoints"
+          "#5  BP - Method  ActionController::Metal#dispatch"
+        else
+          ""
+        end
+      end
+
+      dap_client = instance_double(DebugMcp::DapClient)
+      allow(session).to receive(:client).and_return(dap_client)
+      # First stop: the dispatch escape; after the second continue: user bp
+      allow(dap_client).to receive(:stack_trace).and_return(
+        [{ "name" => "ActionController::Metal#dispatch",
+           "source" => { "path" => "/gems/action_controller/metal.rb" }, "line" => 10 }],
+        [{ "name" => "UsersController#index",
+           "source" => { "path" => "/app/users_controller.rb" }, "line" => 6 }],
+      )
+
+      allow(session).to receive(:eval_expression).with(/debug_mcp_subscriber_ok/, timeout: 15)
+        .and_return(":debug_mcp_subscriber_ok")
+      allow(session).to receive(:continue_execution).and_return(
+        { type: :stopped, body: { "reason" => "breakpoint" } },
+        { type: :stopped, body: { "reason" => "breakpoint" } },
+      )
+      allow(session).to receive(:handle_stop_outcome)
+        .and_return({ type: :stopped, text: "Stop by: breakpoint at users_controller.rb:6" })
+      allow(session).to receive(:eval_string).and_return("[]")
+
+      response = DebugMcp::Tools::TriggerRequest.call(
+        method: "GET", url: "http://127.0.0.1:1/unreachable", timeout: 1,
+        server_context: server_context,
+      )
+
+      expect(session).to have_received(:run_debug_command).with("break ActionController::Metal#dispatch")
+      expect(session).to have_received(:run_debug_command).with("delete 5")
+      expect(session).to have_received(:continue_execution).twice
+      expect(response_text(response)).to include("Breakpoint hit")
+    end
+
+    it "does not arm the escape in normal context" do
+      allow(session).to receive(:eval_expression).with("defined?(Rails)").and_return('"constant"')
+      allow(session).to receive(:in_trap_context?).and_return(false)
+      allow(session).to receive(:eval_expression).with(/debug_mcp_subscriber_ok/, timeout: 15)
+        .and_return(":debug_mcp_subscriber_ok")
+      allow(session).to receive(:eval_string).and_return(nil)
+      allow(session).to receive(:continue_execution).and_return({ type: :interrupted })
+
+      DebugMcp::Tools::TriggerRequest.call(
+        method: "GET", url: "http://127.0.0.1:1/unreachable", timeout: 1,
+        server_context: server_context,
+      )
+
+      expect(session).not_to have_received(:run_debug_command) if session.respond_to?(:run_debug_command)
+    end
+  end
+
+  describe "breakpoint spec bookkeeping on DAP sessions" do
+    it "records specs for line/catch breakpoints and skips one-shots" do
+      allow(session).to receive(:set_line_breakpoint).and_return({ text: "#1  BP - Line  /app.rb:10" })
+      allow(session).to receive(:set_catch_breakpoint).and_return({ text: '#2  BP - Catch  "MyError"' })
+
+      DebugMcp::Tools::SetBreakpoint.call(file: "/app.rb", line: 10, server_context: server_context)
+      DebugMcp::Tools::SetBreakpoint.call(exception_class: "MyError", server_context: server_context)
+      DebugMcp::Tools::SetBreakpoint.call(file: "/app.rb", line: 20, one_shot: true, server_context: server_context)
+
+      expect(manager).to have_received(:record_breakpoint).with("break /app.rb:10")
+      expect(manager).to have_received(:record_breakpoint).with("catch MyError")
+      expect(manager).not_to have_received(:record_breakpoint).with("break /app.rb:20")
+    end
+
+    it "removes matching specs when breakpoints are removed" do
+      allow(session).to receive(:remove_breakpoints_by).and_return({ text: "Deleted breakpoint #2" })
+
+      DebugMcp::Tools::RemoveBreakpoint.call(exception_class: "MyError", server_context: server_context)
+
+      expect(manager).to have_received(:remove_breakpoint_specs_matching).with("catch MyError")
+    end
+  end
+
   describe DebugMcp::NotificationsSubscriber do
     it "defers installation in signal trap context (Zeitwerk const_added would raise)" do
       allow(session).to receive(:eval_expression).with("defined?(Rails)").and_return('"constant"')

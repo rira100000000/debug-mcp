@@ -67,7 +67,7 @@ module DebugMcp
           manager = server_context[:session_manager]
 
           if DapToolSupport.dap_session?(client)
-            return call_dap(client, all: all, breakpoint_number: breakpoint_number,
+            return call_dap(client, manager, all: all, breakpoint_number: breakpoint_number,
                             file: file, line: line, method: method, exception_class: exception_class)
           end
 
@@ -96,13 +96,19 @@ module DebugMcp
 
         # DAP path: the DapSession breakpoint registry owns the numbering,
         # so lookups don't need info-breakpoints text parsing.
-        def call_dap(client, all: nil, breakpoint_number: nil, file: nil, line: nil,
+        def call_dap(client, manager, all: nil, breakpoint_number: nil, file: nil, line: nil,
                      method: nil, exception_class: nil)
           result = if all
+            manager.clear_breakpoint_specs
             client.remove_all_breakpoints
           elsif exception_class || method || (file && line)
-            client.remove_breakpoints_by(file: file, line: line, method: method,
-                                         exception_class: exception_class)
+            r = client.remove_breakpoints_by(file: file, line: line, method: method,
+                                             exception_class: exception_class)
+            unless r[:error]
+              pattern = exception_class ? "catch #{exception_class}" : (method || "#{file}:#{line}")
+              manager.remove_breakpoint_specs_matching(pattern)
+            end
+            r
           elsif breakpoint_number
             client.remove_breakpoint(breakpoint_number)
           else

@@ -180,6 +180,11 @@ module DebugMcp
 
         private
 
+        # Escape target for signal-trap-context attaches: stopping here puts
+        # the request thread in normal context BEFORE start_processing fires,
+        # so the event subscriber catches the request from its beginning.
+        DAP_ESCAPE_METHOD = "ActionController::Metal#dispatch"
+
         # DAP path. Same shape as the console flow — CSRF handling, event
         # subscriber, log capture, concurrent HTTP + wait-for-stop — but the
         # eval-based pieces go through DapSession/protocol-aware helpers and
@@ -189,13 +194,25 @@ module DebugMcp
           csrf_disabled = false
           log_capture = nil
           subscriber_ready = false
+          escape_armed = false
+          want_csrf = method != "GET"
 
           if session.paused
-            if method != "GET" && should_disable_csrf?(skip_csrf, session)
-              csrf_disabled = dap_disable_csrf(session)
+            log_capture = start_log_capture(session) # file-based; trap-safe evals only
+
+            if RailsHelper.rails?(session) && session.in_trap_context?
+              # Trap context (SIGURG attach-pause): installing the subscriber
+              # or toggling CSRF would trip thread restrictions (Zeitwerk's
+              # const_added mutex etc.). Arm a temporary dispatch breakpoint —
+              # this very request escapes to normal context where the setup
+              # runs, then execution continues to the user's breakpoints.
+              escape_armed = dap_arm_escape_breakpoint(session)
             end
-            subscriber_ready = NotificationsSubscriber.install(session)
-            log_capture = start_log_capture(session)
+
+            unless escape_armed
+              csrf_disabled = dap_disable_csrf(session) if want_csrf && should_disable_csrf?(skip_csrf, session)
+              subscriber_ready = NotificationsSubscriber.install(session)
+            end
           end
 
           http_holder = { response: nil, error: nil, done: false }
@@ -207,10 +224,23 @@ module DebugMcp
             session.wait_for_stop(timeout: timeout_sec) { http_holder[:done] }
           end
 
-          # The pre-resume install can fail when the attach-pause left the
-          # process in signal trap context. A breakpoint stop runs in normal
-          # context, so retry once — events for this request are partial,
-          # subsequent trigger_requests get the full set.
+          if escape_armed && result[:type] == :stopped
+            # First stop after arming — normal context. Run the deferred
+            # setup, drop the temporary breakpoint, and if this stop is the
+            # escape itself (not a user breakpoint), continue to the real one.
+            subscriber_ready = NotificationsSubscriber.install(session)
+            csrf_disabled = dap_disable_csrf(session) if want_csrf && should_disable_csrf?(skip_csrf, session)
+            at_escape_stop = dap_escape_stop?(session)
+            dap_disarm_escape_breakpoint(session)
+            escape_armed = false
+
+            if at_escape_stop
+              result = session.continue_execution(timeout: timeout_sec) { http_holder[:done] }
+            end
+          end
+
+          # Fallback retry (e.g. arming failed in trap context): a stop runs
+          # in normal context, so install works from here on.
           if !subscriber_ready && result[:type] == :stopped && session.paused
             subscriber_ready = NotificationsSubscriber.install(session)
           end
@@ -224,9 +254,49 @@ module DebugMcp
         rescue DebugMcp::Error => e
           MCP::Tool::Response.new([{ type: "text", text: "Error: #{e.message}" }])
         ensure
+          # Never leave the temporary dispatch breakpoint behind (it would
+          # stop every future request). Only possible while paused.
+          if escape_armed && session.connected? && session.paused
+            dap_disarm_escape_breakpoint(session)
+          end
           if csrf_disabled && session.connected? && session.paused
             dap_restore_csrf(session)
           end
+        end
+
+        # Register the temporary escape breakpoint through the `,break`
+        # passthrough (breakpoint registration runs in the debug gem's
+        # session thread — safe even in trap context). Returns true on success.
+        def dap_arm_escape_breakpoint(session)
+          output = session.run_debug_command("break #{DAP_ESCAPE_METHOD}")
+          output.lines.first&.match?(/BP - Method/) || false
+        rescue DebugMcp::Error
+          false
+        end
+
+        def dap_disarm_escape_breakpoint(session)
+          output = session.run_debug_command("info breakpoints")
+          output.each_line do |line|
+            next unless line.include?("BP - Method") && line.include?(DAP_ESCAPE_METHOD)
+            next unless (m = line.match(/#(\d+)/))
+
+            session.run_debug_command("delete #{m[1]}")
+            return true
+          end
+          false
+        rescue DebugMcp::Error
+          false
+        end
+
+        # True when the current stop is at the escape breakpoint itself.
+        def dap_escape_stop?(session)
+          frame = session.client.stack_trace(levels: 1).first
+          return false unless frame
+
+          frame["name"].to_s.include?("dispatch") &&
+            frame.dig("source", "path").to_s.include?("action_controller")
+        rescue DebugMcp::Error
+          false
         end
 
         def build_dap_result_response(session, result, method, url, http_thread, http_holder, timeout)

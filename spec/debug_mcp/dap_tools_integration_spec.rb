@@ -154,6 +154,64 @@ RSpec.describe "MCP tools over DAP (integration)" do
     expect(manager.active_sessions).to be_empty
   end
 
+  it "restores recorded breakpoints into a new DAP session" do
+    first = response_text(run_script(breakpoints: ["#{script}:#{ADD_BODY_LINE}"]))
+    expect(first).to include("Set 1 initial breakpoint(s)")
+
+    response_text(DebugMcp::Tools::Disconnect.call(server_context: server_context))
+
+    second = response_text(run_script(restore_breakpoints: true))
+
+    expect(second).to include("Restored 1 breakpoint(s) from previous session")
+    expect(second).to include("break #{script}:#{ADD_BODY_LINE} -> #1  BP - Line")
+    expect(second).to include("Stop by: breakpoint")
+    expect(second).to include("target.rb:#{ADD_BODY_LINE}")
+  end
+
+  it "reads files through the debug session for remote connections" do
+    # Simulate a Docker-style connection: TCP + remote: true means the
+    # debuggee's file system is treated as unreachable, so read_file goes
+    # through in-process evaluation. The target here is local, which makes
+    # the equivalence testable.
+    port = TCPServer.open("127.0.0.1", 0) { |s| s.addr[1] }
+    env = { "RUBY_DEBUG_NO_COLOR" => "true", "RUBYOPT" => nil, "BUNDLE_GEMFILE" => nil,
+            "BUNDLE_BIN_PATH" => nil, "RUBY_DEBUG_OPEN" => "true",
+            "RUBY_DEBUG_PORT" => port.to_s, "RUBY_DEBUG_HOST" => "127.0.0.1" }
+    File.write(script, "sleep 60\n")
+    @pid = Process.spawn(env, RbConfig.ruby, "-I", DEBUG_LIB, "-r", "debug/open", script,
+                         out: File::NULL, err: File::NULL)
+
+    connected = false
+    20.times do
+      TCPSocket.new("127.0.0.1", port).close
+      connected = true
+      break
+    rescue Errno::ECONNREFUSED
+      sleep 0.25
+    end
+    raise "debuggee did not listen" unless connected
+
+    text = response_text(DebugMcp::Tools::Connect.call(
+      port: port, remote: true, protocol: "dap", server_context: server_context,
+    ))
+    expect(text).to include("Connected to debug session (protocol: DAP)")
+
+    session = manager.client(nil)
+    expect(session.remote).to be true
+
+    read = response_text(DebugMcp::Tools::ReadFile.call(
+      path: script, server_context: server_context,
+    ))
+    expect(read).to include("[remote]")
+    expect(read).to include("sleep 60")
+  ensure
+    if @pid
+      Process.kill("KILL", @pid) rescue nil
+      Process.wait(@pid) rescue nil
+      @pid = nil
+    end
+  end
+
   describe "trigger_request against a webrick server" do
     def webrick_source(port)
       <<~RUBY

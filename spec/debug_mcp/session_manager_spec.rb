@@ -415,6 +415,59 @@ RSpec.describe DebugMcp::SessionManager do
       expect(results.size).to eq(1)
       expect(results.first[:error]).to include("lost")
     end
+
+    it "parses console-format specs into structured calls for DAP sessions" do
+      manager.record_breakpoint("break app/models/user.rb:10")
+      manager.record_breakpoint("break lib/thing.rb:5 if: x > 1")
+      manager.record_breakpoint("break User#save")
+      manager.record_breakpoint("catch MyError")
+
+      session = build_mock_dap_session
+      expect(session).to receive(:set_line_breakpoint).with("app/models/user.rb", 10, condition: nil)
+        .and_return({ text: "#1  BP - Line  app/models/user.rb:10" })
+      expect(session).to receive(:set_line_breakpoint).with("lib/thing.rb", 5, condition: "x > 1")
+        .and_return({ text: "#2  BP - Line  lib/thing.rb:5" })
+      expect(session).to receive(:set_method_breakpoint).with("User#save", condition: nil)
+        .and_return({ text: "#3  BP - Method  User#save" })
+      expect(session).to receive(:set_catch_breakpoint).with("MyError")
+        .and_return({ text: '#4  BP - Catch  "MyError"' })
+
+      results = manager.restore_breakpoints(session)
+
+      expect(results.size).to eq(4)
+      expect(results.map { |r| r[:output] }).to all(match(/#\d+\s+BP/))
+    end
+  end
+
+  describe "remote session liveness" do
+    it "does not reap remote sessions based on host-side PID checks" do
+      # A remote (Docker) session reports an in-container PID that means
+      # nothing on the host; only socket liveness may reap it.
+      session = build_mock_dap_session(pid: 999_999_999)
+      allow(session).to receive(:remote).and_return(true)
+
+      sessions = manager.instance_variable_get(:@sessions)
+      sessions["remote"] = DebugMcp::SessionManager::SessionInfo.new(
+        client: session, connected_at: Time.now, last_activity_at: Time.now,
+      )
+
+      expect(manager.cleanup_dead_sessions).to eq([])
+      expect(manager.active_sessions.map { |s| s[:session_id] }).to eq(["remote"])
+    end
+
+    it "still reaps remote sessions whose socket is gone" do
+      session = build_mock_dap_session(pid: 999_999_999, connected: false)
+      allow(session).to receive(:remote).and_return(true)
+
+      sessions = manager.instance_variable_get(:@sessions)
+      sessions["remote"] = DebugMcp::SessionManager::SessionInfo.new(
+        client: session, connected_at: Time.now, last_activity_at: Time.now,
+      )
+
+      cleaned = manager.cleanup_dead_sessions
+
+      expect(cleaned.size).to eq(1)
+    end
   end
 
   describe "#cleanup_dead_sessions" do

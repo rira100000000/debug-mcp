@@ -69,7 +69,7 @@ module DebugMcp
           client = manager.client(session_id)
 
           if DapToolSupport.dap_session?(client)
-            return call_dap(client, file: file, line: line, method: method,
+            return call_dap(client, manager, file: file, line: line, method: method,
                             exception_class: exception_class, condition: condition, one_shot: one_shot)
           end
 
@@ -99,18 +99,31 @@ module DebugMcp
         # `,break` console passthrough (the debug gem's DAP
         # setFunctionBreakpoints is a no-op). The DapSession registry owns
         # breakpoint numbering.
-        def call_dap(client, file: nil, line: nil, method: nil, exception_class: nil,
+        def call_dap(client, manager, file: nil, line: nil, method: nil, exception_class: nil,
                      condition: nil, one_shot: nil)
           result = if exception_class
-            client.set_catch_breakpoint(exception_class)
+            r = client.set_catch_breakpoint(exception_class)
+            manager.record_breakpoint("catch #{exception_class}") unless r[:error]
+            r
           elsif method
             r = client.set_method_breakpoint(method, condition: condition)
             if one_shot && !r[:error]
               r[:text] += "\nNote: one_shot is not supported for method breakpoints on DAP sessions."
             end
+            unless r[:error] || one_shot
+              spec = "break #{method}"
+              spec += " if: #{condition}" if condition
+              manager.record_breakpoint(spec)
+            end
             r
           elsif file && line
-            client.set_line_breakpoint(file, line, condition: condition, one_shot: one_shot)
+            r = client.set_line_breakpoint(file, line, condition: condition, one_shot: one_shot)
+            unless r[:error] || one_shot || r[:text].start_with?("Already set")
+              spec = "break #{file}:#{line}"
+              spec += " if: #{condition}" if condition
+              manager.record_breakpoint(spec)
+            end
+            r
           else
             { text: "Error: Provide 'file' + 'line' for a line breakpoint, " \
                     "'method' for a method breakpoint (e.g., 'User#save'), " \

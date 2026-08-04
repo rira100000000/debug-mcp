@@ -54,9 +54,7 @@ module DebugMcp
             enum: %w[console dap],
             description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
                          "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
-                         "Protocol: structured data and exception breakpoints for arbitrary classes. " \
-                         "Not yet on DAP: trap-context auto-escape, Docker/remote file access, " \
-                         "breakpoint restore across sessions.",
+                         "Protocol: structured data and exception breakpoints for arbitrary classes.",
           },
         },
         required: ["file"],
@@ -68,7 +66,8 @@ module DebugMcp
           manager = server_context[:session_manager]
 
           if protocol.to_s == "dap"
-            return call_dap(manager, file: file, args: args, port: port, breakpoints: breakpoints)
+            return call_dap(manager, file: file, args: args, port: port, breakpoints: breakpoints,
+                            restore_breakpoints: restore_breakpoints)
           end
 
           # Clean up dead sessions from previous runs
@@ -270,8 +269,11 @@ module DebugMcp
         # is identical — only the connection speaks DAP. --nonstop is never
         # used: the debuggee always suspends at load, initial breakpoints are
         # set from the registry, then execution continues.
-        def call_dap(manager, file:, args: [], port: nil, breakpoints: nil)
+        def call_dap(manager, file:, args: [], port: nil, breakpoints: nil, restore_breakpoints: nil)
           cleaned = manager.cleanup_dead_sessions
+
+          # Explicit breakpoints take precedence over restoring saved ones.
+          manager.clear_breakpoint_specs if !restore_breakpoints || breakpoints&.any?
 
           unless File.exist?(file)
             return MCP::Tool::Response.new([{ type: "text", text: "Error: File not found: #{file}" }])
@@ -334,7 +336,8 @@ module DebugMcp
           session.script_file = file
           session.script_args = args
 
-          bp_results = (breakpoints || []).map { |spec| set_dap_breakpoint(session, spec) }
+          bp_results = (breakpoints || []).map { |spec| set_dap_breakpoint(session, manager, spec) }
+          restored = breakpoints&.any? ? [] : manager.restore_breakpoints(session)
 
           # Move past the stop-at-load: with breakpoints, wait for a real
           # stop; without, give quick scripts a moment to finish or hit a
@@ -357,6 +360,13 @@ module DebugMcp
             bp_results.each { |r| text += "\n  #{r[:spec]} -> #{r[:text].lines.first&.strip}" }
           end
 
+          if restored.any?
+            text += "\n\nRestored #{restored.size} breakpoint(s) from previous session:"
+            restored.each do |r|
+              text += r[:error] ? "\n  #{r[:spec]} -> Error: #{r[:error]}" : "\n  #{r[:spec]} -> #{r[:output]}"
+            end
+          end
+
           text += "\n\n"
           text += if handled[:type] == :timeout
             "The script is running (no stop within #{wait}s). " \
@@ -374,16 +384,22 @@ module DebugMcp
 
         # Interpret a run_script breakpoint spec string for a DAP session:
         # "file.rb:10", "Class#method" / "Class.method", or "catch ExcClass".
-        def set_dap_breakpoint(session, spec)
+        def set_dap_breakpoint(session, manager, spec)
           result = if spec.start_with?("catch ")
-            session.set_catch_breakpoint(spec.delete_prefix("catch ").strip)
+            r = session.set_catch_breakpoint(spec.delete_prefix("catch ").strip)
+            manager.record_breakpoint(spec) unless r[:error]
+            r
           elsif (m = spec.match(/\A(.+):(\d+)\z/))
-            session.set_line_breakpoint(m[1], m[2].to_i)
+            r = session.set_line_breakpoint(m[1], m[2].to_i)
+            manager.record_breakpoint("break #{spec}") unless r[:error]
+            r
           else
             r = session.set_method_breakpoint(spec)
             if r[:error]
               r[:text] += "\n(method breakpoints need the class to be defined; " \
                           "set it with set_breakpoint after the class is loaded)"
+            else
+              manager.record_breakpoint("break #{spec}")
             end
             r
           end

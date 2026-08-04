@@ -38,17 +38,23 @@ module DebugMcp
     # debug gem cannot map source paths for breakpoints.
     def self.connect(path: nil, host: nil, port: nil, pause: true, connect_timeout: nil,
                      localfs: nil, initial_stop_wait: DapClient::INITIAL_STOP_WAIT)
+      # Same default as DapClient: UNIX sockets are local; TCP is assumed
+      # remote (Docker etc.) unless told otherwise.
+      localfs = !path.nil? if localfs.nil?
+
       client = DapClient.new
       result = client.connect(path: path, host: host, port: port, pause: pause,
                               localfs: localfs,
                               timeout: connect_timeout || DapClient::DEFAULT_TIMEOUT,
                               initial_stop_wait: initial_stop_wait)
-      new(client, initial_stop: result[:stopped], port: port, socket_path: path)
+      new(client, initial_stop: result[:stopped], port: port, socket_path: path,
+          remote: !localfs)
     end
 
-    def initialize(client, initial_stop: nil, port: nil, socket_path: nil)
+    def initialize(client, initial_stop: nil, port: nil, socket_path: nil, remote: false)
       @client = client
       @initial_stop = initial_stop
+      @remote = remote
       @port = port&.to_i
       @breakpoints = {}
       @next_bp_number = 1
@@ -63,10 +69,11 @@ module DebugMcp
       true
     end
 
-    # Remote (different PID namespace / file system) DAP sessions are not
-    # yet supported — read_file/list_files always use local file access.
+    # True when the debuggee does not share this machine's file system /
+    # PID namespace (Docker etc.). read_file/list_files then go through
+    # in-process evaluation, and the host never signals the target PID.
     def remote
-      false
+      @remote
     end
 
     # --- SessionManager / ExitMessageBuilder compatibility -----------------

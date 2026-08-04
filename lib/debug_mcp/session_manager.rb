@@ -214,18 +214,37 @@ module DebugMcp
     end
 
     # Restore recorded breakpoints on a client. Returns an array of results.
-    # Specs are console command strings, so DAP sessions skip restoration.
+    # Specs are stored as console command strings (the shared serialization
+    # format across protocols); DAP sessions parse them back into structured
+    # DapSession calls, console sessions execute them directly.
     def restore_breakpoints(client)
-      return [] if client.dap?
-
       specs = @mutex.synchronize { @breakpoint_specs.dup }
       return [] if specs.empty?
 
       specs.filter_map do |spec|
-        output = client.send_command(spec)
+        output = if client.dap?
+          apply_breakpoint_spec_dap(client, spec)[:text]
+        else
+          client.send_command(spec)
+        end
         { spec: spec, output: output.lines.first&.strip }
       rescue DebugMcp::Error => e
         { spec: spec, error: e.message }
+      end
+    end
+
+    # Interpret a recorded console-format breakpoint spec on a DAP session.
+    def apply_breakpoint_spec_dap(client, spec)
+      case spec
+      when /\Acatch\s+(\S+)\z/
+        client.set_catch_breakpoint(::Regexp.last_match(1))
+      when /\Abreak\s+(.+?):(\d+)(?:\s+if:\s+(.+))?\z/
+        client.set_line_breakpoint(::Regexp.last_match(1), ::Regexp.last_match(2).to_i,
+                                   condition: ::Regexp.last_match(3))
+      when /\Abreak\s+(\S+)(?:\s+if:\s+(.+))?\z/
+        client.set_method_breakpoint(::Regexp.last_match(1), condition: ::Regexp.last_match(2))
+      else
+        { text: "Error: unrecognized breakpoint spec: #{spec}" }
       end
     end
 
@@ -255,7 +274,7 @@ module DebugMcp
 
       @mutex.synchronize do
         dead_sids = @sessions.each_with_object({}) do |(sid, info), acc|
-          unless process_alive?(info.client.pid)
+          unless session_process_alive?(info.client)
             acc[sid] = :process_died
           else
             unless info.client.connected?
@@ -359,7 +378,7 @@ module DebugMcp
       @mutex.synchronize do
         @sessions.each do |sid, info|
           # Remove sessions whose target process has died
-          unless process_alive?(info.client.pid)
+          unless session_process_alive?(info.client)
             stale[sid] = :process_died
             next
           end
@@ -435,6 +454,16 @@ module DebugMcp
       ClientCleanup.cleanup_and_resume(client, deadline: Time.now + RESUME_DEADLINE)
     rescue StandardError
       # Best-effort: don't let resume failure prevent cleanup
+    end
+
+    # Liveness for a session's target process. Remote sessions (different
+    # PID namespace — Docker etc.) cannot be signalled from the host, and
+    # their reported PID may collide with an unrelated host process, so
+    # socket liveness (checked separately) is the only authority for them.
+    def session_process_alive?(client)
+      return true if client.respond_to?(:remote) && client.remote
+
+      process_alive?(client.pid)
     end
 
     def process_alive?(pid)

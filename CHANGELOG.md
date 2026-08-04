@@ -4,6 +4,29 @@
 
 ### Features
 
+- **Trap-context auto-escape for `trigger_request` on DAP sessions** — attaching to a
+  running Rails/Puma process pauses it in signal trap context, where the event
+  subscriber cannot be installed (Zeitwerk restriction). `trigger_request` now arms a
+  temporary `ActionController::Metal#dispatch` breakpoint and uses the request itself
+  as the escape trigger: the dispatch stop runs in normal context *before*
+  `start_processing` fires, so the subscriber is installed there and **the first
+  request already gets the full Rails Events section**. The temporary breakpoint is
+  removed before continuing to the user's breakpoints. `connect` reports when the
+  attach-pause landed in trap context.
+
+- **Remote (Docker) support for DAP sessions** — `connect(protocol: "dap",
+  remote: true)` (auto-detected for TCP) marks the session as remote:
+  `read_file`/`list_files`/`get_source` fetch through in-process evaluation, and the
+  session reaper no longer signals the (meaningless on the host) container PID —
+  socket liveness decides instead. The reaper fix also applies to console remote
+  sessions.
+
+- **Breakpoint restoration across DAP sessions** — `restore_breakpoints: true` on
+  `connect`/`run_script` now works on DAP sessions. Specs are recorded in the shared
+  console-command format (`break file:line [if: cond]`, `break Class#method`,
+  `catch Class`), so breakpoints carry over between console and DAP sessions in
+  either direction.
+
 - **All remaining tools work on DAP sessions** — `trigger_request` (concurrent HTTP +
   breakpoint wait, pending-response handoff to `continue_execution`, CSRF handling,
   Rails log capture, and the structured Rails Events section), `inspect_object`,

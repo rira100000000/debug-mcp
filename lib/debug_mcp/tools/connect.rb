@@ -74,8 +74,7 @@ module DebugMcp
             description: "Wire protocol for the debug gem connection. 'console' (default) is the " \
                          "battle-tested text protocol. 'dap' (experimental) uses the Debug Adapter " \
                          "Protocol: structured data, exception breakpoints for arbitrary classes, " \
-                         "and uniform pause for local/remote targets. Not yet on DAP: trap-context " \
-                         "auto-escape, Docker/remote file access, breakpoint restore across sessions.",
+                         "and uniform pause for local/remote targets.",
           },
         },
       )
@@ -90,7 +89,8 @@ module DebugMcp
 
           if protocol.to_s == "dap"
             return call_dap(manager, path: path, host: host, port: port,
-                            session_id: session_id, force_reset: force_reset)
+                            session_id: session_id, remote: remote, force_reset: force_reset,
+                            restore_breakpoints: restore_breakpoints)
           end
 
           # Force reset: clean up existing sessions aggressively before reconnecting
@@ -273,7 +273,10 @@ module DebugMcp
         # (works identically for local and remote processes), so none of the
         # console path's signal/wake machinery is needed. Trap-context
         # auto-escape and Rails-specific setup are not yet ported.
-        def call_dap(manager, path: nil, host: nil, port: nil, session_id: nil, force_reset: nil)
+        def call_dap(manager, path: nil, host: nil, port: nil, session_id: nil, remote: nil,
+                     force_reset: nil, restore_breakpoints: nil)
+          manager.clear_breakpoint_specs unless restore_breakpoints
+
           # Same socket auto-discovery as the console path.
           if path.nil? && port.nil?
             sessions = DebugClient.list_sessions
@@ -295,6 +298,7 @@ module DebugMcp
             path: path,
             host: host,
             port: port,
+            remote: remote,
             protocol: :dap,
             connect_timeout: force_reset ? FORCE_RESET_CONNECT_TIMEOUT : nil,
           )
@@ -303,10 +307,24 @@ module DebugMcp
           text += " — PID: #{result[:pid]}" if result[:pid]
           text += "\nSession ID: #{result[:session_id]}"
           text += "\n\n#{result[:output]}" if result[:output]
+
+          session = manager.client(result[:session_id])
+
+          restored = manager.restore_breakpoints(session)
+          if restored.any?
+            text += "\n\nRestored #{restored.size} breakpoint(s) from previous session:"
+            restored.each do |r|
+              text += r[:error] ? "\n  #{r[:spec]} -> Error: #{r[:error]}" : "\n  #{r[:spec]} -> #{r[:output]}"
+            end
+          end
+
+          if session.paused && session.in_trap_context?
+            text += "\n\nNote: the process is paused in signal trap context (SIGURG attach-pause). " \
+                    "Simple expressions work, but DB queries, require, and Mutex operations will fail. " \
+                    "Set a breakpoint and use trigger_request — it escapes trap context automatically."
+          end
           text += "\n\nNote (experimental DAP session): exception breakpoints support arbitrary " \
-                  "classes (set_breakpoint(exception_class: 'YourError')). " \
-                  "Signal-trap-context auto-escape, Docker/remote file access, and breakpoint " \
-                  "restoration across sessions are not yet available on DAP."
+                  "classes (set_breakpoint(exception_class: 'YourError'))."
 
           MCP::Tool::Response.new([{ type: "text", text: text }])
         rescue DebugMcp::Error => e
