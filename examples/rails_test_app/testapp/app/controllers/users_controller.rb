@@ -7,7 +7,10 @@ class UsersController < ApplicationController
   end
 
   def show
-    render json: @user.as_json(include: { posts: { only: [:id, :title, :status] } })
+    render json: @user.as_json(
+      methods: [:email_domain],
+      include: { posts: { only: [:id, :title, :status] } }
+    )
   end
 
   def create

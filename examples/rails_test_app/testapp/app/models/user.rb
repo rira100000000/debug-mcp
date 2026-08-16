@@ -20,6 +20,10 @@ class User < ApplicationRecord
     "#{name} (#{role})"
   end
 
+  def email_domain
+    email.split("@").last
+  end
+
   # 管理者のみが他ユーザーの情報を編集可能
   def editable_by?(editor)
     editor.admin? || editor == self
