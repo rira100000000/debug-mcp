@@ -1,4 +1,6 @@
 class User < ApplicationRecord
+  include AccountIdentity
+
   has_many :posts, dependent: :destroy
   has_many :comments, dependent: :destroy
   has_many :orders

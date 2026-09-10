@@ -23,6 +23,9 @@ module Testapp
     # Initialize configuration defaults for originally generated Rails version.
     config.load_defaults 8.1
 
+    # attr_readonly な属性への代入は、7.1 より前の挙動（例外を出さず保存時に無視）を維持する
+    config.active_record.raise_on_assign_to_attr_readonly = false
+
     # Please, add to the `ignore` list any other `lib` subdirectories that do
     # not contain `.rb` files, or that should not be reloaded or eager loaded.
     # Common ones are `templates`, `generators`, or `middleware`, for example.
